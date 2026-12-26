@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Falling Notes VR</title>
+<style>
+body{background:#100a18;color:#eee;font:18px system-ui,sans-serif;max-width:34em;margin:auto;padding:24px}
+input,select,button{font:inherit;margin:6px 0;padding:8px}
+button{background:#d36cf0;border:0;border-radius:8px;color:#14001c;font-weight:600}
+</style></head><body>
+<h1>Falling Notes VR</h1>
+<p>Your piano <select id="size">
+<option value="21,108">88 keys</option><option value="28,103">76 keys</option>
+<option value="36,96">61 keys</option><option value="36,84">49 keys</option></select></p>
+<p><button id="go">Start in headset</button></p>
+<p id="status">Allow the microphone when asked.</p>
+<ul>
+<li>Line up: touch a controller to the back-left corner of your piano keys and pull the trigger, then the back-right corner. Stick up/down pushes the green dot out or in.</li>
+<li>Menus: point and pull the trigger.</li>
+<li>In a song: <b>X/A</b> pause, <b>Y/B</b> restart, <b>trigger</b> change hands, stick left/right speed, <b>stick click</b> menu.</li>
+<li>Wait mode only: <b>grip</b> loop start/end/off, stick up/down skip.</li>
+</ul>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+function parseMidi(buf) {
+  const d = new DataView(buf); let p = 0;
+  const u8 = () => d.getUint8(p++);
+  const u32 = () => { const v = d.getUint32(p); p += 4; return v; };
+  const vlq = () => { let v = 0, b; do { b = u8(); v = v * 128 + (b & 127); } while (b & 128); return v; };
+  if (u32() !== 0x4d546864) throw Error("not a MIDI file");
+  u32(); d.getUint16(p); p += 2;
+  const tracks = d.getUint16(p); p += 2;
+  const div = d.getUint16(p); p += 2;
+  const events = [];
+  for (let t = 0; t < tracks; t++) {
+    u32(); const end = u32() + p; let tick = 0, status = 0;
+    while (p < end) {
+      tick += vlq();
+      if (d.getUint8(p) & 128) status = u8();
+      if (status === 255) {
+        const type = u8(), len = vlq();
+        if (type === 0x51) events.push({tick, tempo: (u8() << 16 | u8() << 8 | u8()) / 1e6});
+        else p += len;
+      } else if (status >= 240) { p += vlq(); }
+      else {
+        const kind = status >> 4, a = u8(), b = (kind === 12 || kind === 13) ? 0 : u8();
+        if (kind === 9 || kind === 8) events.push({tick, n: a, on: kind === 9 && b > 0, t});
+      }
+    }
+    p = end;
+  }
+  events.sort((x, y) => x.tick - y.tick);
+  let time = 0, last = 0, tempo = .5; const open = {}, notes = [];
+  for (const ev of events) {
+    time += (ev.tick - last) / div * tempo; last = ev.tick;
+    if (ev.tempo) { tempo = ev.tempo; continue; }
+    const key = ev.t + ":" + ev.n;
+    if (open[key] !== undefined) { notes.push({n: ev.n, s: open[key], e: time, t: ev.t}); delete open[key]; }
+    if (ev.on) open[key] = time;
+  }
+  // two tracks = one per hand: the lower-pitched one is the left
+  const ids = [...new Set(notes.map(x => x.t))];
+  const mean = t => { const a = notes.filter(x => x.t === t); return a.reduce((m, x) => m + x.n, 0) / a.length; };
+  const low = ids.length === 2 ? ids.sort((a, b) => mean(a) - mean(b))[0] : null;
+  for (const x of notes) x.left = low === null ? x.n < 60 : x.t === low;
+  return notes;
+}
+
+// ---------- songs: the names listed in songs.json ----------
+let names = [], song = [], title = "", page = 0;
+fetch("songs.json", {cache: "no-store"}).then(r => r.json()).then(j => { names = j; draw(); })
+  .catch(() => $("status").textContent = "songs.json is missing or has a typo.");
+
+// ---------- microphone: look for the pitches we expect ----------
+let analyser = null, spectrum, binHz, history = {}, used = {};
+async function startMic() {
+  const stream = await navigator.mediaDevices.getUserMedia({audio:
+    {echoCancellation: false, noiseSuppression: false, autoGainControl: false}});
+  const audio = new AudioContext(); await audio.resume();
+  analyser = audio.createAnalyser();
+  analyser.fftSize = 8192; analyser.smoothingTimeConstant = 0;
+  audio.createMediaStreamSource(stream).connect(analyser);
+  spectrum = new Float32Array(analyser.frequencyBinCount);
+  binHz = audio.sampleRate / analyser.fftSize;
+}
+function partial(f) {
+  const bin = f / binHz, reach = Math.max(1, Math.round(bin * .015));
+  let peak = -200, floor = 0, count = 0;
+  for (let i = Math.round(bin) - reach; i <= Math.round(bin) + reach; i++) peak = Math.max(peak, spectrum[i]);
+  for (let o = 6; o <= 16; o++) for (const i of [Math.round(bin) - o, Math.round(bin) + o])
+    if (i > 0) { floor += Math.max(-120, spectrum[i]); count++; }
+  return {peak, clear: peak > -80 ? peak - floor / count : 0};
+}
+// true when the note is sounding AND has just got louder (a fresh key press)
+function heard(n, t) {
+  const f = 440 * 2 ** ((n - 69) / 12), a = partial(f), b = partial(2 * f), c = partial(3 * f);
+  const level = Math.max(a.peak, b.peak);
+  const past = (history[n] || []).filter(h => t - h.t < .3);
+  const rose = past.length && level - Math.min(...past.map(h => h.level)) > 6;
+  past.push({t, level}); history[n] = past;
+  return (a.clear > 18 || (b.clear > 18 && c.clear > 12)) && rose && !(t - used[n] < .2);
+}
+
+// ---------- scene ----------
+const renderer = new THREE.WebGLRenderer({antialias: true, alpha: true});
+renderer.xr.enabled = true;
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera();
+const solid = color => new THREE.MeshBasicMaterial({color, transparent: true, side: THREE.DoubleSide});
+function box(w, h, color) { return new THREE.Mesh(new THREE.PlaneGeometry(w, h), solid(color)); }
+function canvasPanel(w, h, cw, ch) {
+  const canvas = document.createElement("canvas"); canvas.width = cw; canvas.height = ch;
+  const map = new THREE.CanvasTexture(canvas), mesh = box(w, h, 0xffffff);
+  mesh.material.map = map;
+  return {mesh, map, c: canvas.getContext("2d"), w: cw, h: ch};
+}
+const menu = canvasPanel(.64, .48, 1024, 768), bar = canvasPanel(.64, .06, 1024, 96);
+const dot = new THREE.Mesh(new THREE.SphereGeometry(.008), solid(0x00ff88)); scene.add(dot);
+const pads = [0, 1].map(i => {
+  const c = renderer.xr.getController(i);
+  c.addEventListener("connected", e => c.userData = {src: e.data, held: []});
+  c.addEventListener("disconnected", () => c.userData = {});
+  const ray = new THREE.Line(new THREE.BufferGeometry().setFromPoints(
+    [new THREE.Vector3(), new THREE.Vector3(0, 0, -.8)]), new THREE.LineBasicMaterial({color: 0xffffff}));
+  c.add(ray); c.userData = {}; c.ray = ray; scene.add(c); return c;
+});
+
+let piano = null, corner = null, keys = {}, blocks = [], reach = 0;
+let screen = "menu", mode = "follow", playing = false, now = -3, rate = 1, hands = 0;
+let loopA = null, loopB = null, buttonsOnMenu = [], hover = null, shown = "";
+const FALL = .22, HANDS = ["both hands", "right hand", "left hand"];
+const isBlack = n => [1,3,6,8,10].includes(n % 12);
+const active = b => hands === 0 || (hands === 2) === b.left;
+
+function build(left, right) {
+  const [lo, hi] = $("size").value.split(",").map(Number);
+  const across = new THREE.Vector3(right.x - left.x, 0, right.z - left.z);
+  const length = across.length(); across.normalize();
+  const up = new THREE.Vector3(0, 1, 0);
+  piano = new THREE.Group();
+  piano.position.set(left.x, (left.y + right.y) / 2, left.z);
+  piano.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(
+    across, up, new THREE.Vector3().crossVectors(across, up)));
+  let whites = 0, i = 0;
+  for (let n = lo; n <= hi; n++) if (!isBlack(n)) whites++;
+  const w = length / whites; keys = {};
+  for (let n = lo; n <= hi; n++) {
+    keys[n] = isBlack(n) ? {x: i * w, w: w * .55} : {x: (i + .5) * w, w: w * .85};
+    if (!isBlack(n)) { const m = box(.002, .03, 0xffffff); m.position.set(i++ * w, .015, 0); piano.add(m); }
+  }
+  const line = box(length, .004, 0xffffff); line.position.x = length / 2; piano.add(line);
+  menu.mesh.position.set(length / 2, .5, .01); bar.mesh.position.set(length / 2, 1.27, 0);
+  piano.add(menu.mesh, bar.mesh); scene.add(piano);
+  show("menu");
+}
+function clearBlocks() { for (const b of blocks) piano.remove(b.mesh); blocks = []; }
+function show(name) {
+  screen = name; playing = false;
+  if (name !== "game") clearBlocks();
+  menu.mesh.visible = name !== "game"; bar.mesh.visible = name === "game";
+  draw();
+}
+function start() {
+  clearBlocks();
+  blocks = song.filter(note => keys[note.n]).map(note => {
+    const k = keys[note.n], dark = isBlack(note.n);
+    const mesh = box(k.w, 1, note.left ? (dark ? 0x1777aa : 0x35c5ff) : (dark ? 0x9b30b5 : 0xe66cff));
+    mesh.position.set(k.x, 0, dark ? .002 : 0); mesh.visible = false; piano.add(mesh);
+    return {...note, mesh, hit: false, judged: false};
+  });
+  now = -3; history = {}; used = {}; shown = ""; loopA = loopB = null;
+  show("game"); playing = true;
+}
+async function load(name) {
+  try {
+    const r = await fetch(encodeURIComponent(name));
+    if (!r.ok) throw Error("not found");
+    song = parseMidi(await r.arrayBuffer()); title = name; start();
+  } catch (e) { title = "Could not load " + name; draw(); }
+}
+
+// ---------- menus ----------
+function draw() {
+  const c = menu.c; buttonsOnMenu = [];
+  c.fillStyle = "#14001c"; c.fillRect(0, 0, menu.w, menu.h);
+  c.textAlign = "center";
+  const text = (t, y, size = 48) => { c.fillStyle = "#fff"; c.font = size + "px sans-serif"; c.fillText(t, 512, y); };
+  const button = (label, y, run) => {
+    const b = {y, run, i: buttonsOnMenu.length};
+    c.fillStyle = hover === b.i ? "#f0a0ff" : "#a94cc4"; c.fillRect(162, y, 700, 80);
+    c.fillStyle = "#14001c"; c.font = "40px sans-serif"; c.fillText(label, 512, y + 54);
+    buttonsOnMenu.push(b);
+  };
+  if (screen === "menu") {
+    text("Falling Notes", 130, 72);
+    button("Play along (scored)", 230, () => { mode = "follow"; show("songs"); });
+    button("Wait for me", 340, () => { mode = "wait"; show("songs"); });
+    button("Line up piano again", 450, lineUp);
+    if (!analyser) text("Microphone is off", 640, 36);
+  } else if (screen === "songs") {
+    text("Pick a song", 80, 56);
+    names.slice(page * 5, page * 5 + 5).forEach((n, i) => button(n, 120 + i * 95, () => load(n)));
+    if (names.length > 5) button("More songs", 595, () => { page = (page + 1) % Math.ceil(names.length / 5); draw(); });
+    button("Back", 685, () => show("menu"));
+  } else if (screen === "score") {
+    text("Score", 110, 72); text(title, 180, 32);
+    const pct = list => list.length ? Math.round(100 * list.filter(b => b.hit).length / list.length) + "%" : "-";
+    const done = blocks.length ? blocks : last;
+    const played = done.filter(b => b.judged);
+    text("Left hand: " + pct(played.filter(b => b.left)), 290);
+    text("Right hand: " + pct(played.filter(b => !b.left)), 370);
+    text("Both together: " + pct(played), 450);
+    button("Retry", 540, start);
+    button("Main menu", 650, () => show("menu"));
+  }
+  menu.map.needsUpdate = true;
+}
+let last = [];
+function finish() { last = blocks.slice(); show("score"); }
+function lineUp() { if (piano) scene.remove(piano); piano = null; corner = null; blocks = []; screen = "menu"; playing = false; }
+
+// ---------- controllers ----------
+const ray = new THREE.Raycaster();
+function controls(dt) {
+  dot.visible = !piano;
+  for (const pad of pads) {
+    const {src, held} = pad.userData;
+    pad.ray.visible = false;
+    // only real Touch controllers: bare hands report themselves differently
+    if (!src || !src.gamepad || src.hand || !src.profiles.some(p => p.includes("touch"))) continue;
+    const g = src.gamepad, down = g.buttons.map(b => !!b.pressed);
+    const hit = i => down[i] && !held[i];
+    const x = g.axes[2] || 0, y = g.axes[3] || 0;
+    const flickY = Math.abs(y) > .7 && Math.abs(y) > Math.abs(x);
+    const flickX = Math.abs(x) > .7 && Math.abs(x) > Math.abs(y);
+    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(pad.getWorldQuaternion(new THREE.Quaternion()));
+    const at = pad.getWorldPosition(new THREE.Vector3());
+    if (!piano) {
+      if (Math.abs(y) > .3) reach = Math.min(.5, Math.max(0, reach - y * .1 * dt));
+      dot.position.copy(at).addScaledVector(forward, reach);
+      if (hit(0)) {
+        const pt = dot.position.clone();
+        if (!corner) corner = pt; else if (pt.distanceTo(corner) > .4) build(corner, pt);
+      }
+    } else if (screen !== "game") {
+      pad.ray.visible = true;
+      ray.set(at, forward);
+      const found = ray.intersectObject(menu.mesh)[0];
+      let over = null;
+      if (found) {
+        const px = found.uv.x * menu.w, py = (1 - found.uv.y) * menu.h;
+        const b = buttonsOnMenu.find(b => px > 162 && px < 862 && py > b.y && py < b.y + 80);
+        if (b) over = b.i;
+      }
+      if (over !== hover) { hover = over; draw(); }
+      if (hit(0) && over !== null) { const run = buttonsOnMenu[over].run; hover = null; run(); }
+    } else {
+      if (hit(0)) hands = (hands + 1) % 3;
+      if (hit(4)) playing = !playing;
+      if (hit(5)) start();
+      if (hit(3)) show("menu");
+      if (flickX && !held.x) rate = Math.min(1.5, Math.max(.25, rate + Math.sign(x) * .1));
+      if (mode === "wait") {
+        if (hit(1)) {
+          if (loopA === null) loopA = Math.max(0, now);
+          else if (loopB === null && now > loopA + .5) { loopB = now; rewind(loopA - 1); }
+          else loopA = loopB = null;
+        }
+        if (flickY && !held.y) rewind(Math.max(-3, now - Math.sign(y) * 5));
+      }
+    }
+    down.x = flickX; down.y = flickY; pad.userData.held = down;
+  }
+}
+function rewind(t) { now = t; for (const b of blocks) b.hit = b.judged = b.s < t; }
+
+// ---------- game ----------
+function game(dt, t) {
+  if (playing) {
+    let next = now + dt * rate;
+    if (mode === "wait") {
+      const waiting = blocks.filter(b => !b.hit && active(b));
+      if (waiting.length) next = Math.min(next, Math.max(now, Math.min(...waiting.map(b => b.s))));
+    }
+    now = next;
+    if (analyser) {
+      analyser.getFloatFrequencyData(spectrum);
+      const results = {};
+      for (const b of blocks) {
+        if (b.judged || !active(b)) continue;
+        // listen a little before and after the note reaches the keys
+        if (b.s - now > .35 * rate) continue;
+        if (!(b.n in results)) results[b.n] = heard(b.n, t);
+        const ready = mode === "follow" || b.s - now < .15;
+        if (results[b.n] && ready) { b.hit = b.judged = true; used[b.n] = t; results[b.n] = false; }
+        else if (mode === "follow" && now > b.s + .4 * rate) b.judged = true;   // missed
+      }
+    }
+    if (loopB !== null && now >= loopB) rewind(loopA - 1);
+    else if (blocks.every(b => now > b.e + 1.5 || !active(b)) && now > 0) {
+      if (mode === "follow") return finish();
+      return show("menu");
+    }
+  }
+  for (const b of blocks) {
+    const bottom = Math.max(0, (b.s - now) * FALL), top = Math.min(1.2, (b.e - now) * FALL - .005);
+    b.mesh.visible = top > bottom;
+    if (b.mesh.visible) { b.mesh.scale.y = top - bottom; b.mesh.position.y = (top + bottom) / 2; }
+    b.mesh.material.opacity = !active(b) ? .12 : b.hit ? .35 : .9;
+  }
+  const status = `${mode === "wait" ? "Wait" : "Play along"} | ${Math.round(rate * 100)}% | ${HANDS[hands]}` +
+    (loopA === null ? "" : loopB === null ? " | loop start set" : " | looping") + (playing ? "" : " | paused");
+  if (status !== shown) {
+    shown = status; const c = bar.c;
+    c.fillStyle = "#14001c"; c.fillRect(0, 0, bar.w, bar.h);
+    c.fillStyle = "#fff"; c.font = "36px sans-serif"; c.textAlign = "center"; c.fillText(status, 512, 60);
+    bar.map.needsUpdate = true;
+  }
+}
+let prev = 0;
+function frame(ms) {
+  const dt = Math.min(.1, (ms - prev) / 1000); prev = ms;
+  controls(dt);
+  if (piano && screen === "game") game(dt, ms / 1000);
+  renderer.render(scene, camera);
+}
+$("go").onclick = async () => {
+  if (!navigator.xr || !await navigator.xr.isSessionSupported("immersive-ar"))
+    return $("status").textContent = "Open this page in the Quest browser to start.";
+  if (!analyser) await startMic().catch(e => $("status").textContent = "No microphone: " + e.message);
+  const session = await navigator.xr.requestSession("immersive-ar", {requiredFeatures: ["local-floor"]});
+  lineUp();
+  renderer.xr.setReferenceSpaceType("local-floor");
+  await renderer.xr.setSession(session);
+  renderer.setAnimationLoop(frame);
+};
+</script></body></html>
