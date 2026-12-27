@@ -113,7 +113,7 @@ let call = "";
 
 // ---------- settings, remembered on this headset ----------
 const DELAYS = [0, .05, .1, .15, .2, .25, .3], SPEEDS = {Slow: .15, Normal: .22, Fast: .32};
-let settings = {delay: .1, speed: "Normal"};   // delay: how late the mic hears a key
+let settings = {delay: .1, speed: "Normal", view: "Falling"};   // delay: how late the mic hears a key
 try { Object.assign(settings, JSON.parse(localStorage.getItem("notes-settings"))); } catch (e) {}
 function change(name, list) {
   settings[name] = list[(list.indexOf(settings[name]) + 1) % list.length];
@@ -144,7 +144,7 @@ const pads = [0, 1].map(i => {
   c.add(ray); c.userData = {}; c.ray = ray; scene.add(c); return c;
 });
 
-let piano = null, corner = null, keys = {}, blocks = [], reach = 0;
+let track = null, piano = null, corner = null, keys = {}, blocks = [], reach = 0;
 let screen = "menu", mode = "follow", playing = false, now = -3, rate = 1, hands = 0;
 let loopA = null, loopB = null, buttonsOnMenu = [], hover = null, shown = "";
 const HANDS = ["both hands", "right hand", "left hand"];
@@ -168,11 +168,12 @@ function build(left, right) {
     if (!isBlack(n)) { const m = box(.002, .03, 0xffffff); m.position.set(i++ * w, .015, 0); piano.add(m); }
   }
   const line = box(length, .004, 0xffffff); line.position.x = length / 2; piano.add(line);
+  track = new THREE.Group(); piano.add(track);   // holds the notes
   menu.mesh.position.set(length / 2, .5, .01); bar.mesh.position.set(length / 2, 1.27, 0);
   piano.add(menu.mesh, bar.mesh); scene.add(piano);
   show("menu");
 }
-function clearBlocks() { for (const b of blocks) piano.remove(b.mesh); blocks = []; }
+function clearBlocks() { for (const b of blocks) b.mesh.removeFromParent(); blocks = []; }
 function show(name) {
   screen = name; playing = false;
   if (name !== "game") clearBlocks();
@@ -181,10 +182,14 @@ function show(name) {
 }
 function start() {
   clearBlocks();
+  // Falling: notes stand upright. Highway: laid back, rising gently away from you.
+  const highway = settings.view === "Highway";
+  track.rotation.x = highway ? .2 - Math.PI / 2 : 0;
+  track.position.y = highway ? .005 : 0;
   blocks = song.filter(note => keys[note.n]).map(note => {
     const k = keys[note.n], dark = isBlack(note.n);
     const mesh = box(k.w, 1, note.left ? (dark ? 0x1777aa : 0x35c5ff) : (dark ? 0x9b30b5 : 0xe66cff));
-    mesh.position.set(k.x, 0, dark ? .002 : 0); mesh.visible = false; piano.add(mesh);
+    mesh.position.set(k.x, 0, dark ? .002 : 0); mesh.visible = false; track.add(mesh);
     return {...note, mesh, hit: false, judged: false};
   });
   now = -3; history = {}; used = {}; shown = ""; call = ""; loopA = loopB = null;
@@ -221,8 +226,9 @@ function draw() {
     text("Settings", 130, 72);
     button(`Mic delay: ${settings.delay.toFixed(2)} s`, 230, () => change("delay", DELAYS));
     button(`Note speed: ${settings.speed}`, 340, () => change("speed", Object.keys(SPEEDS)));
-    text("Keeps saying Late? Raise the delay. Early? Lower it.", 490, 32);
-    button("Back", 600, () => show("menu"));
+    button(`View: ${settings.view}`, 450, () => change("view", ["Falling", "Highway"]));
+    text("Keeps saying Late? Raise the delay. Early? Lower it.", 580, 32);
+    button("Back", 620, () => show("menu"));
   } else if (screen === "songs") {
     text("Pick a song", 80, 56);
     names.slice(page * 5, page * 5 + 5).forEach((n, i) => button(n, 120 + i * 95, () => load(n)));
