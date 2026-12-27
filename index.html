@@ -103,7 +103,6 @@ function heard(n, t) {
 
 // ---------- timing score (all in real seconds, + means late) ----------
 const PERFECT = .08, EARLY = .35, LATE = .4;
-const MIC_DELAY = .1;   // the microphone hears a key a little after you press it
 function judge(d) {
   const off = Math.abs(d);
   if (off <= PERFECT) return {pts: 1, call: "Perfect"};
@@ -111,6 +110,16 @@ function judge(d) {
   return {pts: 1 - .5 * Math.min(1, (off - PERFECT) / (edge - PERFECT)), call: d < 0 ? "Early" : "Late"};
 }
 let call = "";
+
+// ---------- settings, remembered on this headset ----------
+const DELAYS = [0, .05, .1, .15, .2, .25, .3], SPEEDS = {Slow: .15, Normal: .22, Fast: .32};
+let settings = {delay: .1, speed: "Normal"};   // delay: how late the mic hears a key
+try { Object.assign(settings, JSON.parse(localStorage.getItem("notes-settings"))); } catch (e) {}
+function change(name, list) {
+  settings[name] = list[(list.indexOf(settings[name]) + 1) % list.length];
+  try { localStorage.setItem("notes-settings", JSON.stringify(settings)); } catch (e) {}
+  draw();
+}
 
 // ---------- scene ----------
 const renderer = new THREE.WebGLRenderer({antialias: true, alpha: true});
@@ -138,7 +147,7 @@ const pads = [0, 1].map(i => {
 let piano = null, corner = null, keys = {}, blocks = [], reach = 0;
 let screen = "menu", mode = "follow", playing = false, now = -3, rate = 1, hands = 0;
 let loopA = null, loopB = null, buttonsOnMenu = [], hover = null, shown = "";
-const FALL = .22, HANDS = ["both hands", "right hand", "left hand"];
+const HANDS = ["both hands", "right hand", "left hand"];
 const isBlack = n => [1,3,6,8,10].includes(n % 12);
 const active = b => hands === 0 || (hands === 2) === b.left;
 
@@ -206,7 +215,14 @@ function draw() {
     button("Play along (scored)", 230, () => { mode = "follow"; show("songs"); });
     button("Wait for me", 340, () => { mode = "wait"; show("songs"); });
     button("Line up piano again", 450, lineUp);
-    if (!analyser) text("Microphone is off", 640, 36);
+    button("Settings", 560, () => show("settings"));
+    if (!analyser) text("Microphone is off", 710, 36);
+  } else if (screen === "settings") {
+    text("Settings", 130, 72);
+    button(`Mic delay: ${settings.delay.toFixed(2)} s`, 230, () => change("delay", DELAYS));
+    button(`Note speed: ${settings.speed}`, 340, () => change("speed", Object.keys(SPEEDS)));
+    text("Keeps saying Late? Raise the delay. Early? Lower it.", 490, 32);
+    button("Back", 600, () => show("menu"));
   } else if (screen === "songs") {
     text("Pick a song", 80, 56);
     names.slice(page * 5, page * 5 + 5).forEach((n, i) => button(n, 120 + i * 95, () => load(n)));
@@ -301,14 +317,14 @@ function game(dt, t) {
       for (const b of blocks) {
         if (b.judged || !active(b)) continue;
         // listen a little before and after the note reaches the keys
-        if (b.s - now > (EARLY - MIC_DELAY) * rate) continue;
+        if (b.s - now > (EARLY - settings.delay) * rate) continue;
         if (!(b.n in results)) results[b.n] = heard(b.n, t);
         const ready = mode === "follow" || b.s - now < .15;
         if (results[b.n] && ready) {
           b.hit = b.judged = true; used[b.n] = t; results[b.n] = false;
-          if (mode === "follow") { Object.assign(b, judge((now - b.s) / rate - MIC_DELAY)); call = b.call; }
+          if (mode === "follow") { Object.assign(b, judge((now - b.s) / rate - settings.delay)); call = b.call; }
         }
-        else if (mode === "follow" && now > b.s + (LATE + MIC_DELAY) * rate) { b.judged = true; call = "Missed"; }
+        else if (mode === "follow" && now > b.s + (LATE + settings.delay) * rate) { b.judged = true; call = "Missed"; }
       }
     }
     if (loopB !== null && now >= loopB) rewind(loopA - 1);
@@ -318,7 +334,7 @@ function game(dt, t) {
     }
   }
   for (const b of blocks) {
-    const bottom = Math.max(0, (b.s - now) * FALL), top = Math.min(1.2, (b.e - now) * FALL - .005);
+    const bottom = Math.max(0, (b.s - now) * SPEEDS[settings.speed]), top = Math.min(1.2, (b.e - now) * SPEEDS[settings.speed] - .005);
     b.mesh.visible = top > bottom;
     if (b.mesh.visible) { b.mesh.scale.y = top - bottom; b.mesh.position.y = (top + bottom) / 2; }
     b.mesh.material.opacity = !active(b) ? .12 : b.hit ? .35 : .9;
