@@ -101,6 +101,17 @@ function heard(n, t) {
   return (a.clear > 18 || (b.clear > 18 && c.clear > 12)) && rose && !(t - used[n] < .2);
 }
 
+// ---------- timing score (all in real seconds, + means late) ----------
+const PERFECT = .08, EARLY = .35, LATE = .4;
+const MIC_DELAY = .1;   // the microphone hears a key a little after you press it
+function judge(d) {
+  const off = Math.abs(d);
+  if (off <= PERFECT) return {pts: 1, call: "Perfect"};
+  const edge = d < 0 ? EARLY : LATE;   // full marks fade to half marks at the edge
+  return {pts: 1 - .5 * Math.min(1, (off - PERFECT) / (edge - PERFECT)), call: d < 0 ? "Early" : "Late"};
+}
+let call = "";
+
 // ---------- scene ----------
 const renderer = new THREE.WebGLRenderer({antialias: true, alpha: true});
 renderer.xr.enabled = true;
@@ -167,7 +178,7 @@ function start() {
     mesh.position.set(k.x, 0, dark ? .002 : 0); mesh.visible = false; piano.add(mesh);
     return {...note, mesh, hit: false, judged: false};
   });
-  now = -3; history = {}; used = {}; shown = ""; loopA = loopB = null;
+  now = -3; history = {}; used = {}; shown = ""; call = ""; loopA = loopB = null;
   show("game"); playing = true;
 }
 async function load(name) {
@@ -203,12 +214,14 @@ function draw() {
     button("Back", 685, () => show("menu"));
   } else if (screen === "score") {
     text("Score", 110, 72); text(title, 180, 32);
-    const pct = list => list.length ? Math.round(100 * list.filter(b => b.hit).length / list.length) + "%" : "-";
+    const pct = list => list.length ? Math.round(100 * list.reduce((sum, b) => sum + (b.pts || 0), 0) / list.length) + "%" : "-";
     const done = blocks.length ? blocks : last;
     const played = done.filter(b => b.judged);
     text("Left hand: " + pct(played.filter(b => b.left)), 290);
     text("Right hand: " + pct(played.filter(b => !b.left)), 370);
     text("Both together: " + pct(played), 450);
+    const count = word => played.filter(b => b.call === word).length;
+    text(`${count("Perfect")} perfect, ${count("Early")} early, ${count("Late")} late, ${played.filter(b => !b.hit).length} missed`, 510, 30);
     button("Retry", 540, start);
     button("Main menu", 650, () => show("menu"));
   }
@@ -288,11 +301,14 @@ function game(dt, t) {
       for (const b of blocks) {
         if (b.judged || !active(b)) continue;
         // listen a little before and after the note reaches the keys
-        if (b.s - now > .35 * rate) continue;
+        if (b.s - now > (EARLY - MIC_DELAY) * rate) continue;
         if (!(b.n in results)) results[b.n] = heard(b.n, t);
         const ready = mode === "follow" || b.s - now < .15;
-        if (results[b.n] && ready) { b.hit = b.judged = true; used[b.n] = t; results[b.n] = false; }
-        else if (mode === "follow" && now > b.s + .4 * rate) b.judged = true;   // missed
+        if (results[b.n] && ready) {
+          b.hit = b.judged = true; used[b.n] = t; results[b.n] = false;
+          if (mode === "follow") { Object.assign(b, judge((now - b.s) / rate - MIC_DELAY)); call = b.call; }
+        }
+        else if (mode === "follow" && now > b.s + (LATE + MIC_DELAY) * rate) { b.judged = true; call = "Missed"; }
       }
     }
     if (loopB !== null && now >= loopB) rewind(loopA - 1);
@@ -308,7 +324,8 @@ function game(dt, t) {
     b.mesh.material.opacity = !active(b) ? .12 : b.hit ? .35 : .9;
   }
   const status = `${mode === "wait" ? "Wait" : "Play along"} | ${Math.round(rate * 100)}% | ${HANDS[hands]}` +
-    (loopA === null ? "" : loopB === null ? " | loop start set" : " | looping") + (playing ? "" : " | paused");
+    (loopA === null ? "" : loopB === null ? " | loop start set" : " | looping") + (playing ? "" : " | paused") +
+    (mode === "follow" && call ? " | " + call : "");
   if (status !== shown) {
     shown = status; const c = bar.c;
     c.fillStyle = "#14001c"; c.fillRect(0, 0, bar.w, bar.h);
