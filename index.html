@@ -177,6 +177,55 @@ const pads = [0, 1].map(i => {
   return c;
 });
 
+// ---------- letters and see-through hands ----------
+const LETTERS = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"], labelCache = {};
+const flatSquare = new THREE.PlaneGeometry(1, 1);
+function letter(n, ink) {   // a small square showing the note's name
+  const id = LETTERS[n % 12] + ink;
+  if (!labelCache[id]) {
+    const canvas = document.createElement("canvas"); canvas.width = canvas.height = 96;
+    const c = canvas.getContext("2d");
+    c.fillStyle = ink; c.font = "bold 62px sans-serif"; c.textAlign = "center"; c.textBaseline = "middle";
+    c.fillText(LETTERS[n % 12], 48, 50);
+    labelCache[id] = new THREE.MeshBasicMaterial({map: new THREE.CanvasTexture(canvas), transparent: true});
+  }
+  return new THREE.Mesh(flatSquare, labelCache[id]);
+}
+const CHAINS = [["wrist", "thumb-metacarpal", "thumb-phalanx-proximal", "thumb-phalanx-distal", "thumb-tip"],
+  ...["index", "middle", "ring", "pinky"].map(f => ["wrist", f + "-finger-metacarpal", f + "-finger-phalanx-proximal",
+    f + "-finger-phalanx-intermediate", f + "-finger-phalanx-distal", f + "-finger-tip"])];
+const ball = new THREE.SphereGeometry(1, 10, 8), tube = new THREE.CylinderGeometry(1, 1, 1, 10, 1, true);
+const hidden = new THREE.MeshBasicMaterial({colorWrite: false, transparent: true});   // stops parts doubling up
+const skin = new THREE.MeshBasicMaterial({color: 0xdde6ee, transparent: true, opacity: .38, depthWrite: false});
+function handPart(shape) {
+  const part = new THREE.Mesh(shape, hidden), shade = new THREE.Mesh(shape, skin);
+  part.renderOrder = 10; shade.renderOrder = 11; part.add(shade); part.visible = false; scene.add(part);
+  return part;
+}
+let ghosts = null;
+function drawHands() {
+  ghosts = ghosts || handModels.map(() => CHAINS.map(chain =>
+    ({balls: chain.map(() => handPart(ball)), tubes: chain.slice(1).map(() => handPart(tube))})));
+  const up = new THREE.Vector3(0, 1, 0), along = new THREE.Vector3();
+  handModels.forEach((hand, h) => CHAINS.forEach((chain, c) => {
+    const joints = chain.map(name => virtual() && hand.visible && hand.joints && hand.joints[name]);
+    const {balls, tubes} = ghosts[h][c];
+    joints.forEach((j, i) => {
+      balls[i].visible = !!(j && j.visible);
+      if (!balls[i].visible) return;
+      j.getWorldPosition(balls[i].position); balls[i].scale.setScalar(j.jointRadius || .008);
+    });
+    tubes.forEach((t, i) => {
+      t.visible = balls[i].visible && balls[i + 1].visible;
+      if (!t.visible) return;
+      along.subVectors(balls[i + 1].position, balls[i].position);
+      const length = along.length(), r = (balls[i].scale.x + balls[i + 1].scale.x) / 2;
+      t.position.copy(balls[i].position).addScaledVector(along, .5);
+      t.quaternion.setFromUnitVectors(up, along.normalize()); t.scale.set(r, length, r);
+    });
+  }));
+}
+
 // ---------- virtual keyboard: tap a table, tracked by your fingertips ----------
 const TIPS = ["thumb-tip", "index-finger-tip", "middle-finger-tip", "ring-finger-tip", "pinky-finger-tip"];
 const KNUCKLES = ["thumb-metacarpal", "index-finger-phalanx-proximal", "middle-finger-phalanx-proximal",
@@ -192,7 +241,7 @@ const fingers = Array.from({length: 10}, () => {
   shadow.visible = false; shadow.renderOrder = 2; shadow.material.depthTest = false; scene.add(shadow);
   return {marker, shadow, past: [], armed: false, down: false, poke: false, low: 0, key: null, stop: null};
 });
-let board = null, tapPads = [], padGroup = null, keyMesh = {}, keyLength = .15, synth = null;
+let backdrop = null, beats = [], board = null, tapPads = [], padGroup = null, keyMesh = {}, keyLength = .15, synth = null;
 let presses = new Set();   // keys tapped during this frame
 const virtual = () => settings.listen === "Virtual keys";
 
@@ -201,13 +250,23 @@ function buildBoard(lo, hi, w) {
   board = new THREE.Group(); keyMesh = {}; piano.add(board);
   for (let n = lo; n <= hi; n++) {
     const dark = isBlack(n), length = keyLength * (dark ? .63 : 1);
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(dark ? keys[n].w : w * .93, .004, length),
-      new THREE.MeshBasicMaterial({color: dark ? 0x17121a : 0xeeeae0, transparent: true,
-        opacity: dark ? .75 : .45, depthWrite: false}));   // see your hands through the keys
-    mesh.position.set(keys[n].x, dark ? -.001 : -.0025, length / 2);
-    mesh.userData.color = mesh.material.color.getHex();
+    // shaded like the notes, so each key looks solid
+    const shape = new THREE.BoxGeometry(dark ? keys[n].w : w * .93, .012, length);
+    shape.setAttribute("color", new THREE.Float32BufferAttribute(
+      [.7, .7, 1, .5, .85, .6].flatMap(v => Array(12).fill(v)), 3));
+    const mesh = new THREE.Mesh(shape, new THREE.MeshBasicMaterial(
+      {color: dark ? 0x1b1b1f : 0xf6f4ee, vertexColors: true}));
+    mesh.position.set(keys[n].x, dark ? -.001 : -.006, length / 2);
+    mesh.userData = {color: mesh.material.color.getHex(), y: mesh.position.y};
+    if (!dark) {
+      const name = letter(n, "#111111"); name.rotation.x = -Math.PI / 2;
+      name.scale.setScalar(w * .7); name.position.set(0, .0063, length / 2 - w * .5); mesh.add(name);
+    }
     board.add(mesh); keyMesh[n] = mesh;
   }
+  const strip = new THREE.Mesh(new THREE.BoxGeometry(w * Object.keys(keys).filter(n => !isBlack(+n)).length, .014, .012),
+    new THREE.MeshBasicMaterial({color: 0x050505}));
+  strip.position.set((keys[lo].x + keys[hi].x) / 2, -.004, -.006); board.add(strip);
   // buttons to tap with a finger, left of the keyboard
   padGroup = new THREE.Group(); piano.add(padGroup);
   const actions = [["Pause", () => playing = !playing], ["Restart", () => start()],
@@ -253,7 +312,6 @@ function sound(n) {
 }
 function lift(f) {
   if (f.stop) f.stop();
-  if (f.key !== null && keyMesh[f.key]) keyMesh[f.key].material.color.setHex(keyMesh[f.key].userData.color);
   f.down = false; f.poke = false; f.key = null; f.stop = null; f.past = [];
 }
 const spot = new THREE.Vector3();
@@ -317,9 +375,18 @@ function touch(t) {
       f.down = true; f.poke = !flick; f.past = [];
       if (pad) { pad.run(); continue; }
       f.key = n; presses.add(n); f.stop = sound(n);
-      keyMesh[n].material.color.setHex(0x00ff88);
     }
   });
+}
+function lightKeys() {
+  const wanted = {};
+  if (screen === "game") for (const b of blocks)
+    if (active(b) && b.s - now < .08 && now < b.e) wanted[b.n] = b.left ? 0xe0218a : 0x1493e6;
+  for (const n in keyMesh) {
+    const mesh = keyMesh[n], down = fingers.some(f => f.key === +n);
+    mesh.material.color.setHex(wanted[n] ?? (down ? 0x22cc55 : mesh.userData.color));
+    mesh.position.y = mesh.userData.y - (down ? .004 : 0);
+  }
 }
 // rest your fingertips on the table: their height becomes the key height
 function measure(t) {
@@ -367,7 +434,11 @@ function build(left, right) {
   track = new THREE.Group(); piano.add(track);   // holds the notes
   const back = box(length, 1.2, 0x121216);       // dark backdrop behind them
   back.material.opacity = .88; back.material.depthWrite = false; back.renderOrder = -1;
-  back.position.set(length / 2, .6, -.002); track.add(back);
+  back.position.set(length / 2, .6, -.002); track.add(back); backdrop = back;
+  beats = Array.from({length: 12}, () => {
+    const m = box(length, .0015, 0xffffff);
+    m.material.opacity = .3; m.material.depthWrite = false; m.position.x = length / 2; track.add(m); return m;
+  });
   for (let edge = 0; edge <= whites; edge++) {   // faint guide lines between the note lanes
     const guide = box(.001, 1.2, 0xffffff);
     guide.material.opacity = .18; guide.material.depthWrite = false; guide.renderOrder = -.5;
@@ -392,12 +463,21 @@ function start() {
   const highway = settings.view === "Highway";
   track.rotation.x = highway ? -Math.PI / 2 : 0;
   track.position.y = highway ? .005 : 0;
+  backdrop.visible = !highway;
   blocks = song.filter(note => keys[note.n]).map(note => {
     const k = keys[note.n], dark = isBlack(note.n);
-    const depth = dark ? .035 : .022;
-    const mesh = noteBox(k.w, depth, note.left ? (dark ? 0x1777aa : 0x35c5ff) : (dark ? 0x9b30b5 : 0xe66cff));
+    const depth = highway ? (dark ? .016 : .01) : (dark ? .035 : .022);
+    const base = note.left ? (dark ? 0xa81768 : 0xf0359c) : (dark ? 0x0e6cab : 0x2aa4f4);
+    const mesh = noteBox(k.w, depth, base);
+    const name = letter(note.n, "#ffffff"), size = Math.min(k.w * .95, .022);
+    mesh.add(name); name.scale.setScalar(size);
+    const reshape = mesh.userData.setLength;
+    mesh.userData.setLength = h => {
+      reshape(h); name.visible = h > size;
+      name.position.set(0, -h / 2 + size / 2 + .001, depth / 2 + .0006);
+    };
     mesh.position.set(k.x, 0, depth / 2); mesh.visible = false; track.add(mesh);
-    return {...note, mesh, hit: false, judged: false};
+    return {...note, mesh, base, hit: false, judged: false};
   });
   now = -3; history = {}; used = {}; shown = ""; call = ""; loopA = loopB = null;
   show("game"); playing = true;
@@ -563,10 +643,15 @@ function game(dt, t) {
       return show("menu");
     }
   }
+  beats.forEach((m, i) => {
+    m.position.y = (i + 1 - (((now % 1) + 1) % 1)) * SPEEDS[settings.speed] - SPEEDS[settings.speed];
+    m.visible = settings.view === "Highway" && m.position.y >= 0 && m.position.y <= 1.2;
+  });
   for (const b of blocks) {
     const bottom = Math.max(0, (b.s - now) * SPEEDS[settings.speed]), top = Math.min(1.2, (b.e - now) * SPEEDS[settings.speed] - .005);
     b.mesh.visible = top > bottom;
     if (b.mesh.visible) { b.mesh.userData.setLength(top - bottom); b.mesh.position.y = (top + bottom) / 2; }
+    b.mesh.material.color.setHex(!b.judged && b.s - now < .3 && active(b) ? 0x22c94a : b.base);   // next up: green
     b.mesh.material.opacity = !active(b) ? .12 : b.hit ? .35 : .9;
   }
   const status = `${mode === "wait" ? "Wait" : "Play along"} | ${Math.round(rate * 100)}% | ${HANDS[hands]}` +
@@ -583,7 +668,8 @@ let prev = 0;
 function frame(ms) {
   const dt = Math.min(.1, (ms - prev) / 1000); prev = ms;
   controls(dt);
-  if (piano) touch(ms / 1000);
+  if (piano) { touch(ms / 1000); lightKeys(); }
+  drawHands();
   if (piano && screen === "game") game(dt, ms / 1000);
   renderer.render(scene, camera);
 }
