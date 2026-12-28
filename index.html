@@ -126,13 +126,34 @@ const renderer = new THREE.WebGLRenderer({antialias: true, alpha: true});
 renderer.xr.enabled = true;
 const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera();
 const solid = color => new THREE.MeshBasicMaterial({color, transparent: true, side: THREE.DoubleSide});
-// a solid note: each face has its own shade so the shape reads as 3D
+// a solid note with bevelled edges. It is reshaped (not stretched) as its length
+// changes, so the bevels stay the same size on short and long notes.
+const BEVEL = .0045;
 function noteBox(w, depth, color) {
-  const shape = new THREE.BoxGeometry(w, 1, depth);
-  const shades = [.3, .3, .55, .55, 1, .2];   // two sides, two ends, top, bottom
-  shape.setAttribute("color", new THREE.Float32BufferAttribute(
-    shades.flatMap(v => Array(12).fill(v)), 3));
-  return new THREE.Mesh(shape, new THREE.MeshBasicMaterial({color, transparent: true, vertexColors: true}));
+  const shape = new THREE.BoxGeometry(1, 1, 1, 3, 3, 3);   // outer segments become the bevels
+  const pos = shape.attributes.position, r = Math.min(BEVEL, w * .35, depth * .35);
+  const ends = [], colors = [];
+  for (let i = 0; i < pos.count; i++) {
+    const p = [pos.getX(i), pos.getY(i), pos.getZ(i)];
+    const side = p.map(Math.sign), out = p.map((v, a) => Math.abs(v) > .4 ? side[a] : 0);
+    const len = Math.hypot(...out), [dx, dy, dz] = out.map(v => v / len);
+    pos.setXYZ(i, side[0] * (w / 2 - r) + dx * r, 0, side[2] * (depth / 2 - r) + dz * r);
+    ends.push([side[1], dy]);
+    const v = .3 * dx * dx + .55 * dy * dy + (dz > 0 ? 1 : .2) * dz * dz;   // shade by direction
+    colors.push(v, v, v);
+  }
+  shape.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+  const mesh = new THREE.Mesh(shape, new THREE.MeshBasicMaterial({color, transparent: true, vertexColors: true}));
+  mesh.frustumCulled = false;
+  let length = -1;
+  mesh.userData.setLength = h => {
+    if (Math.abs(h - length) < 1e-5) return;
+    length = h;
+    const ry = Math.min(r, h / 2);
+    ends.forEach(([side, dy], i) => pos.setY(i, side * (h / 2 - ry) + dy * ry));
+    pos.needsUpdate = true;
+  };
+  return mesh;
 }
 function box(w, h, color) { return new THREE.Mesh(new THREE.PlaneGeometry(w, h), solid(color)); }
 function canvasPanel(w, h, cw, ch) {
@@ -155,6 +176,7 @@ const pads = [0, 1].map(i => {
 let track = null, piano = null, corner = null, keys = {}, blocks = [], reach = 0;
 let screen = "menu", mode = "follow", playing = false, now = -3, rate = 1, hands = 0;
 let loopA = null, loopB = null, buttonsOnMenu = [], hover = null, shown = "";
+const RATES = [.25, .5, .75, 1, 1.25, 1.5, 1.75, 2];   // playback speed presets
 const HANDS = ["both hands", "right hand", "left hand"];
 const isBlack = n => [1,3,6,8,10].includes(n % 12);
 const active = b => hands === 0 || (hands === 2) === b.left;
@@ -178,13 +200,18 @@ function build(left, right) {
   const line = box(length, .004, 0xffffff); line.position.x = length / 2; piano.add(line);
   track = new THREE.Group(); piano.add(track);   // holds the notes
   const back = box(length, 1.2, 0x121216);       // dark backdrop behind them
-  back.material.opacity = .6; back.material.depthWrite = false; back.renderOrder = -1;
+  back.material.opacity = .88; back.material.depthWrite = false; back.renderOrder = -1;
   back.position.set(length / 2, .6, -.002); track.add(back);
+  for (let edge = 0; edge <= whites; edge++) {   // faint guide lines between the note lanes
+    const guide = box(.001, 1.2, 0xffffff);
+    guide.material.opacity = .18; guide.material.depthWrite = false; guide.renderOrder = -.5;
+    guide.position.set(edge * w, .6, -.001); track.add(guide);
+  }
   menu.mesh.position.set(length / 2, .5, .01); bar.mesh.position.set(length / 2, 1.27, 0);
   piano.add(menu.mesh, bar.mesh); scene.add(piano);
   show("menu");
 }
-function clearBlocks() { for (const b of blocks) b.mesh.removeFromParent(); blocks = []; }
+function clearBlocks() { for (const b of blocks) { b.mesh.removeFromParent(); b.mesh.geometry.dispose(); b.mesh.material.dispose(); } blocks = []; }
 function show(name) {
   screen = name; playing = false;
   if (name !== "game") clearBlocks();
@@ -306,7 +333,7 @@ function controls(dt) {
       if (hit(4)) playing = !playing;
       if (hit(5)) start();
       if (hit(3)) show("menu");
-      if (flickX && !held.x) rate = Math.min(1.5, Math.max(.25, rate + Math.sign(x) * .1));
+      if (flickX && !held.x) rate = RATES[Math.min(RATES.length - 1, Math.max(0, RATES.indexOf(rate) + Math.sign(x)))];
       if (mode === "wait") {
         if (hit(1)) {
           if (loopA === null) loopA = Math.max(0, now);
@@ -355,7 +382,7 @@ function game(dt, t) {
   for (const b of blocks) {
     const bottom = Math.max(0, (b.s - now) * SPEEDS[settings.speed]), top = Math.min(1.2, (b.e - now) * SPEEDS[settings.speed] - .005);
     b.mesh.visible = top > bottom;
-    if (b.mesh.visible) { b.mesh.scale.y = top - bottom; b.mesh.position.y = (top + bottom) / 2; }
+    if (b.mesh.visible) { b.mesh.userData.setLength(top - bottom); b.mesh.position.y = (top + bottom) / 2; }
     b.mesh.material.opacity = !active(b) ? .12 : b.hit ? .35 : .9;
   }
   const status = `${mode === "wait" ? "Wait" : "Play along"} | ${Math.round(rate * 100)}% | ${HANDS[hands]}` +
