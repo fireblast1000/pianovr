@@ -16,7 +16,7 @@ button{background:#d36cf0;border:0;border-radius:8px;color:#14001c;font-weight:6
 <ul>
 <li>Line up: touch a controller to the back-left corner of your piano keys and pull the trigger, then the back-right corner. Stick up/down pushes the green dot out or in.</li>
 <li>Menus: point and pull the trigger, or with bare hands point and pinch.</li>
-<li>Virtual keys (turn on in Settings): line up on a table, put the controllers down and tap the keys. The pads left of the keyboard pause, restart and change speed. If keys press too early or not at all, change Key height in Settings.</li>
+<li>Virtual keys (turn on in Settings): line up on a table, put the controllers down and tap the keys. The pads left of the keyboard pause, restart and change speed. First use Set table height in Settings. Tap by flicking a finger, or poke with one finger.</li>
 <li>In a song: <b>X/A</b> pause, <b>Y/B</b> restart, <b>trigger</b> change hands, stick left/right speed, <b>stick click</b> menu.</li>
 <li>Wait mode only: <b>grip</b> loop start/end/off, stick up/down skip.</li>
 </ul>
@@ -114,13 +114,14 @@ let call = "";
 
 // ---------- settings, remembered on this headset ----------
 const DELAYS = [0, .05, .1, .15, .2, .25, .3], SPEEDS = {Slow: .15, Normal: .22, Fast: .32};
-let settings = {delay: .1, speed: "Normal", view: "Falling", listen: "Microphone", height: 0};   // delay: how late the mic hears a key
+let settings = {delay: .1, speed: "Normal", view: "Falling", listen: "Microphone", height: 0, touch: "Normal"};   // delay: how late the mic hears a key
 try { Object.assign(settings, JSON.parse(localStorage.getItem("notes-settings"))); } catch (e) {}
 function change(name, list) {
   settings[name] = list[(list.indexOf(settings[name]) + 1) % list.length];
-  try { localStorage.setItem("notes-settings", JSON.stringify(settings)); } catch (e) {}
+  save();
   draw();
 }
+function save() { try { localStorage.setItem("notes-settings", JSON.stringify(settings)); } catch (e) {} }
 
 // ---------- scene ----------
 const renderer = new THREE.WebGLRenderer({antialias: true, alpha: true});
@@ -178,12 +179,17 @@ const pads = [0, 1].map(i => {
 
 // ---------- virtual keyboard: tap a table, tracked by your fingertips ----------
 const TIPS = ["thumb-tip", "index-finger-tip", "middle-finger-tip", "ring-finger-tip", "pinky-finger-tip"];
-const HEIGHTS = [0, 1, 2, 3, 4, -4, -3, -2, -1];   // cm up or down from where you lined up
+const KNUCKLES = ["thumb-metacarpal", "index-finger-phalanx-proximal", "middle-finger-phalanx-proximal",
+  "ring-finger-phalanx-proximal", "pinky-finger-phalanx-proximal"];
+const TOUCH = {Low: .009, Normal: .006, High: .004};   // how far a finger must flick down
+let measureAt = null;   // when to read the table height
 const handModels = [0, 1].map(i => { const h = renderer.xr.getHand(i); scene.add(h); return h; });
 const fingers = Array.from({length: 10}, () => {
   const marker = new THREE.Mesh(new THREE.SphereGeometry(.005), solid(0xffffff));
   marker.visible = false; scene.add(marker);
-  return {marker, armed: false, down: false, key: null, stop: null};
+  const shadow = new THREE.Mesh(new THREE.CircleGeometry(1, 20), solid(0x00ccff));
+  shadow.visible = false; shadow.renderOrder = 2; shadow.material.depthTest = false; scene.add(shadow);
+  return {marker, shadow, past: [], armed: false, down: false, poke: false, low: 0, key: null, stop: null};
 });
 let board = null, tapPads = [], padGroup = null, keyMesh = {}, keyLength = .15, synth = null;
 let presses = new Set();   // keys tapped during this frame
@@ -195,7 +201,8 @@ function buildBoard(lo, hi, w) {
   for (let n = lo; n <= hi; n++) {
     const dark = isBlack(n), length = keyLength * (dark ? .63 : 1);
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(dark ? keys[n].w : w * .93, .004, length),
-      new THREE.MeshBasicMaterial({color: dark ? 0x17121a : 0xeeeae0}));
+      new THREE.MeshBasicMaterial({color: dark ? 0x17121a : 0xeeeae0, transparent: true,
+        opacity: dark ? .75 : .45, depthWrite: false}));   // see your hands through the keys
     mesh.position.set(keys[n].x, dark ? -.001 : -.0025, length / 2);
     mesh.userData.color = mesh.material.color.getHex();
     board.add(mesh); keyMesh[n] = mesh;
@@ -246,36 +253,83 @@ function sound(n) {
 function lift(f) {
   if (f.stop) f.stop();
   if (f.key !== null && keyMesh[f.key]) keyMesh[f.key].material.color.setHex(keyMesh[f.key].userData.color);
-  f.down = false; f.key = null; f.stop = null;
+  f.down = false; f.poke = false; f.key = null; f.stop = null; f.past = [];
 }
 const spot = new THREE.Vector3();
-function touch() {
+// A press is a finger moving on its own: flicking down from its knuckle, or poking
+// out below the other fingers. A whole flat hand moving down plays nothing.
+function touch(t) {
   presses = new Set();
   const surface = settings.height / 100;
   const tracked = handModels.some(h => h.visible);
   board.visible = virtual(); board.position.y = surface;
   padGroup.visible = screen === "game" && tracked; padGroup.position.y = surface;
   piano.updateMatrixWorld(true);
-  handModels.forEach((hand, h) => TIPS.forEach((tip, t) => {
-    const f = fingers[h * 5 + t], joint = hand.joints && hand.joints[tip];
-    if (!hand.visible || !joint || !joint.visible || !(virtual() || padGroup.visible)) {
-      lift(f); f.armed = false; f.marker.visible = false; return;
-    }
-    joint.getWorldPosition(f.marker.position); f.marker.visible = true;
-    const p = piano.worldToLocal(spot.copy(f.marker.position));
-    const y = p.y - (joint.jointRadius || .008) - surface;   // bottom of the fingertip
-    f.marker.material.color.setHex(f.down ? 0x00ff88 : 0xffffff);
-    if (y > .012) { f.armed = true; lift(f); }          // lifted: ready to press again
-    else if (f.armed && y <= .004 && y > -.05) {
-      f.armed = false;
+  if (measureAt !== null) return measure(t);
+  handModels.forEach((hand, h) => {
+    const read = TIPS.map((name, i) => {
+      const f = fingers[h * 5 + i];
+      const tip = hand.joints && hand.joints[name], base = hand.joints && hand.joints[KNUCKLES[i]];
+      if (!hand.visible || !tip || !tip.visible || !base || !base.visible || !(virtual() || padGroup.visible)) {
+        lift(f); f.armed = false; f.marker.visible = f.shadow.visible = false; return null;
+      }
+      tip.getWorldPosition(f.marker.position); f.marker.visible = true;
+      const p = piano.worldToLocal(f.marker.position.clone());
+      const y = p.y - (tip.jointRadius || .008) - surface;      // bottom of the fingertip
+      const bend = p.y - piano.worldToLocal(base.getWorldPosition(spot)).y;   // tip against knuckle
+      f.past = f.past.filter(q => t - q.t < .16); f.past.push({t, bend});
+      return {f, i, p, y, bend, drop: Math.max(...f.past.map(q => q.bend)) - bend};
+    });
+    // movement shared by all four fingers is the hand tilting, not a key press
+    const four = read.slice(1).filter(Boolean);
+    const shared = four.length === 4 ? Math.max(0, Math.min(...four.map(r => r.drop))) : 0;
+    for (const r of read) {
+      if (!r) continue;
+      const {f, i, p, y} = r;
+      f.marker.material.color.setHex(f.down ? 0x00ff88 : 0xffffff);
+      // the spot under each finger shrinks as the finger gets closer
+      f.shadow.visible = y < .12;
+      f.shadow.position.copy(piano.localToWorld(spot.set(p.x, surface + .002, p.z)));
+      f.shadow.quaternion.copy(piano.quaternion); f.shadow.rotateX(-Math.PI / 2);
+      f.shadow.scale.setScalar(.003 + Math.max(0, y) * .12);
+      f.shadow.material.opacity = .7;
+      if (f.down) {
+        f.low = Math.min(f.low, r.bend);
+        if (r.bend > f.low + .005 || y > (f.poke ? .016 : .045)) lift(f);
+        continue;
+      }
+      if (y > .012) f.armed = true;
+      const others = four.filter(o => o !== r).map(o => o.y).sort((a, b) => a - b);
+      const flick = r.drop - shared > TOUCH[settings.touch] && y < .03;
+      const poke = i > 0 && f.armed && y < .008 && others.length === 3 && others[1] - y > .015;
+      if (!(flick || poke) || y < -.06) continue;
+      f.armed = false; f.low = r.bend;
       const pad = padGroup.visible && tapPads.find(b => Math.abs(p.x - b.x) < .035 && Math.abs(p.z - b.z) < .021);
-      if (pad) { f.down = true; pad.run(); return; }
-      const n = virtual() ? keyAt(p.x, p.z) : null;
-      if (n === null) return;
-      f.down = true; f.key = n; presses.add(n); f.stop = sound(n);
+      const n = pad || !virtual() ? null : keyAt(p.x, p.z);
+      if (!pad && n === null) continue;
+      f.down = true; f.poke = !flick; f.past = [];
+      if (pad) { pad.run(); continue; }
+      f.key = n; presses.add(n); f.stop = sound(n);
       keyMesh[n].material.color.setHex(0x00ff88);
     }
-  }));
+  });
+}
+// rest your fingertips on the table: their height becomes the key height
+function measure(t) {
+  fingers.forEach(f => { lift(f); f.shadow.visible = false; });
+  if (t < measureAt) return;
+  const heights = [];
+  for (const hand of handModels) for (const name of TIPS) {
+    const tip = hand.visible && hand.joints && hand.joints[name];
+    if (tip && tip.visible) heights.push(piano.worldToLocal(tip.getWorldPosition(spot)).y - (tip.jointRadius || .008));
+  }
+  measureAt = null;
+  if (heights.length) {
+    heights.sort((a, b) => a - b);
+    settings.height = Math.round(heights[Math.floor(heights.length / 2)] * 1000) / 10;
+    save();
+  }
+  draw();
 }
 
 let track = null, piano = null, corner = null, keys = {}, blocks = [], reach = 0;
@@ -371,11 +425,13 @@ function draw() {
   } else if (screen === "settings") {
     text("Settings", 100, 64);
     button(`Listen with: ${settings.listen}`, 140, () => change("listen", ["Microphone", "Virtual keys"]));
-    button(`Mic delay: ${settings.delay.toFixed(2)} s`, 228, () => change("delay", DELAYS));
-    button(`Key height: ${settings.height} cm`, 316, () => change("height", HEIGHTS));
+    if (virtual()) button(`Tap sensitivity: ${settings.touch}`, 228, () => change("touch", Object.keys(TOUCH)));
+    else button(`Mic delay: ${settings.delay.toFixed(2)} s`, 228, () => change("delay", DELAYS));
+    button(measureAt === null ? `Set table height (${settings.height} cm)` : "Rest fingers on table...", 316,
+      () => { measureAt = prev / 1000 + 4; draw(); });
     button(`Note speed: ${settings.speed}`, 404, () => change("speed", Object.keys(SPEEDS)));
     button(`View: ${settings.view}`, 492, () => change("view", ["Falling", "Highway"]));
-    text("Mic keeps saying Late? Raise the delay.", 615, 30);
+    text(virtual() ? "Table height: pinch, then rest fingertips for 4 s." : "Mic keeps saying Late? Raise the delay.", 615, 30);
     button("Back", 650, () => show("menu"));
   } else if (screen === "songs") {
     text("Pick a song", 80, 56);
@@ -399,7 +455,7 @@ function draw() {
 }
 let last = [];
 function finish() { last = blocks.slice(); show("score"); }
-function lineUp() { for (const f of fingers) { lift(f); f.marker.visible = false; } if (piano) scene.remove(piano); piano = null; corner = null; blocks = []; screen = "menu"; playing = false; }
+function lineUp() { measureAt = null; for (const f of fingers) { lift(f); f.marker.visible = f.shadow.visible = false; } if (piano) scene.remove(piano); piano = null; corner = null; blocks = []; screen = "menu"; playing = false; }
 
 // ---------- controllers ----------
 const ray = new THREE.Raycaster();
@@ -520,7 +576,7 @@ let prev = 0;
 function frame(ms) {
   const dt = Math.min(.1, (ms - prev) / 1000); prev = ms;
   controls(dt);
-  if (piano) touch();
+  if (piano) touch(ms / 1000);
   if (piano && screen === "game") game(dt, ms / 1000);
   renderer.render(scene, camera);
 }
