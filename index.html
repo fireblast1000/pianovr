@@ -16,7 +16,7 @@ button{background:#d36cf0;border:0;border-radius:8px;color:#14001c;font-weight:6
 <ul>
 <li>Line up: touch a controller to the back-left corner of your piano keys and pull the trigger, then the back-right corner. Stick up/down pushes the green dot out or in.</li>
 <li>Menus: point and pull the trigger, or with bare hands point and pinch.</li>
-<li>Virtual keys (turn on in Settings): line up on a table, put the controllers down and tap the keys. The pads left of the keyboard pause, restart and change speed. First use Set table height in Settings. Tap by flicking a finger, or poke with one finger.</li>
+<li>Virtual keys (turn on in Settings): line up on a table, put the controllers down and tap the keys. The pads left of the keyboard pause, restart and change speed. First use Set table height in Settings. Tap quickly by flicking or poking with a finger; resting your hand does nothing.</li>
 <li>In a song: <b>X/A</b> pause, <b>Y/B</b> restart, <b>trigger</b> change hands, stick left/right speed, <b>stick click</b> menu.</li>
 <li>Wait mode only: <b>grip</b> loop start/end/off, stick up/down skip.</li>
 </ul>
@@ -181,7 +181,8 @@ const pads = [0, 1].map(i => {
 const TIPS = ["thumb-tip", "index-finger-tip", "middle-finger-tip", "ring-finger-tip", "pinky-finger-tip"];
 const KNUCKLES = ["thumb-metacarpal", "index-finger-phalanx-proximal", "middle-finger-phalanx-proximal",
   "ring-finger-phalanx-proximal", "pinky-finger-phalanx-proximal"];
-const TOUCH = {Low: .009, Normal: .006, High: .004};   // how far a finger must flick down
+// how far (m) a finger must tap, and how fast (m/s). Resting your hand is slower than this
+const TOUCH = {Low: {far: .009, fast: .2}, Normal: {far: .006, fast: .12}, High: {far: .004, fast: .07}};
 let measureAt = null;   // when to read the table height
 const handModels = [0, 1].map(i => { const h = renderer.xr.getHand(i); scene.add(h); return h; });
 const fingers = Array.from({length: 10}, () => {
@@ -277,8 +278,12 @@ function touch(t) {
       const p = piano.worldToLocal(f.marker.position.clone());
       const y = p.y - (tip.jointRadius || .008) - surface;      // bottom of the fingertip
       const bend = p.y - piano.worldToLocal(base.getWorldPosition(spot)).y;   // tip against knuckle
-      f.past = f.past.filter(q => t - q.t < .16); f.past.push({t, bend});
-      return {f, i, p, y, bend, drop: Math.max(...f.past.map(q => q.bend)) - bend};
+      f.past = f.past.filter(q => t - q.t < .16); f.past.push({t, bend, y});
+      // downward speed, read over at least 25 ms so that tracking shake doesn't count
+      const recent = f.past.filter(q => t - q.t > .025 && t - q.t < .09);
+      const speed = key => Math.max(0, ...recent.map(q => (q[key] - (key === "y" ? y : bend)) / (t - q.t)));
+      return {f, i, p, y, bend, drop: Math.max(...f.past.map(q => q.bend)) - bend,
+        flickSpeed: speed("bend"), fallSpeed: speed("y")};
     });
     // movement shared by all four fingers is the hand tilting, not a key press
     const four = read.slice(1).filter(Boolean);
@@ -300,8 +305,10 @@ function touch(t) {
       }
       if (y > .012) f.armed = true;
       const others = four.filter(o => o !== r).map(o => o.y).sort((a, b) => a - b);
-      const flick = r.drop - shared > TOUCH[settings.touch] && y < .03;
-      const poke = i > 0 && f.armed && y < .008 && others.length === 3 && others[1] - y > .015;
+      const need = TOUCH[settings.touch];
+      const flick = r.drop - shared > need.far && r.flickSpeed > need.fast && y < .03;
+      const poke = i > 0 && f.armed && y < .008 && r.fallSpeed > need.fast &&
+        others.length === 3 && others[1] - y > .015;
       if (!(flick || poke) || y < -.06) continue;
       f.armed = false; f.low = r.bend;
       const pad = padGroup.visible && tapPads.find(b => Math.abs(p.x - b.x) < .035 && Math.abs(p.z - b.z) < .021);
