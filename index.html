@@ -6,12 +6,15 @@
 body{background:#100a18;color:#eee;font:18px system-ui,sans-serif;max-width:34em;margin:auto;padding:24px}
 input,select,button{font:inherit;margin:6px 0;padding:8px}
 button{background:#d36cf0;border:0;border-radius:8px;color:#14001c;font-weight:600}
+canvas.desk{position:fixed;inset:0;touch-action:none}
+#help{position:fixed;left:0;right:0;bottom:0;padding:8px 12px;background:#14001ccc;font-size:14px;text-align:center}
+#help button{padding:2px 10px;margin:0 0 0 8px}
 </style></head><body>
 <h1>Falling Notes VR</h1>
 <p>Your piano <select id="size">
 <option value="21,108">88 keys</option><option value="28,103">76 keys</option>
 <option value="36,96">61 keys</option><option value="36,84">49 keys</option></select></p>
-<p><button id="go">Start in headset</button></p>
+<p><button id="go">Start in headset</button> <button id="desk">Start on computer</button></p>
 <p id="status">Allow the microphone when asked.</p>
 <ul>
 <li>Line up: touch a controller to the back-left corner of your piano keys and pull the trigger, then the back-right corner. Stick up/down pushes the green dot out or in.</li>
@@ -263,6 +266,8 @@ function drawHands() {
 }
 
 // ---------- MIDI cable ----------
+let desktop = false, typed = new Set(), typedQueue = [];
+const midiHeld = new Set(), held = new Map();   // held: computer key or mouse -> note being played
 let midiQueue = [], midiNames = null;   // names of what's plugged in, "" if nothing
 async function startMidi() {
   if (midiNames) return;
@@ -272,7 +277,8 @@ async function startMidi() {
       const inputs = [...access.inputs.values()];
       for (const input of inputs) input.onmidimessage = e => {
         const [type, note, speed] = e.data;
-        if ((type & 0xf0) === 0x90 && speed) midiQueue.push(note);
+        if ((type & 0xf0) === 0x90 && speed) { midiQueue.push(note); midiHeld.add(note); }
+        else if ((type & 0xe0) === 0x80) midiHeld.delete(note);
       };
       midiNames = inputs.map(i => i.name).join(", "); draw();
     };
@@ -505,7 +511,7 @@ function lightKeys() {
   if (screen === "game") for (const b of blocks)
     if (active(b) && b.s - now < .08 && now < b.e) wanted[b.n] = b.left ? 0xe0218a : 0x1493e6;
   for (const n in keyMesh) {
-    const mesh = keyMesh[n], down = fingers.some(f => f.key === +n);
+    const mesh = keyMesh[n], down = fingers.some(f => f.key === +n) || (desktop && (midiHeld.has(+n) || [...held.values()].some(h => h.n === +n)));
     mesh.material.color.setHex(wanted[n] ?? (down ? 0x22cc55 : mesh.userData.color));
     mesh.position.y = mesh.userData.y - (down ? .004 : 0);
   }
@@ -753,18 +759,18 @@ function game(dt, t) {
     now = next;
     const keyed = virtual() || settings.listen === "MIDI";   // presses arrive as keys, not sound
     const delay = virtual() ? .09 : keyed ? .02 : settings.delay;
-    if (keyed || analyser) {
-      if (!keyed) analyser.getFloatFrequencyData(spectrum);
+    if (keyed || analyser || desktop) {
+      if (!keyed && analyser) analyser.getFloatFrequencyData(spectrum);
       const results = {};
       for (const b of blocks) {
         if (b.judged || !active(b)) continue;
         // listen a little before and after the note reaches the keys
         if (b.s - now > (EARLY - delay) * rate) continue;
-        if (!(b.n in results)) results[b.n] = keyed ? presses.has(b.n) : heard(b.n, t);
+        if (!(b.n in results)) results[b.n] = typed.has(b.n) || (keyed ? presses.has(b.n) : !!analyser && heard(b.n, t));
         const ready = mode === "follow" || b.s - now < .15;
         if (results[b.n] && ready) {
           b.hit = b.judged = true; used[b.n] = t; results[b.n] = false;
-          if (mode === "follow") { Object.assign(b, judge((now - b.s) / rate - delay)); call = b.call; }
+          if (mode === "follow") { Object.assign(b, judge((now - b.s) / rate - (typed.has(b.n) ? 0 : delay))); call = b.call; }
         }
         else if (mode === "follow" && now > b.s + (LATE + delay) * rate) { b.judged = true; call = "Missed"; }
       }
@@ -799,8 +805,11 @@ function game(dt, t) {
 let prev = 0;
 function frame(ms) {
   const dt = Math.min(.1, (ms - prev) / 1000); prev = ms;
-  controls(dt);
-  if (piano) { touch(ms / 1000); lightKeys(); }
+  if (desktop) { typed = new Set(typedQueue); typedQueue = []; } else controls(dt);
+  if (piano) {
+    touch(ms / 1000); lightKeys();
+    if (desktop) { board.visible = true; padGroup.visible = screen === "game"; }
+  }
   drawHands();
   if (piano && screen === "game") game(dt, ms / 1000);
   renderer.render(scene, camera);
@@ -816,5 +825,122 @@ $("go").onclick = async () => {
   renderer.xr.setReferenceSpaceType("local-floor");
   await renderer.xr.setSession(session);
   renderer.setAnimationLoop(frame);
+};
+
+// ---------- desktop version: mouse and computer keyboard stand in for the headset ----------
+// two rows of the computer keyboard, each starting on a C
+const ROWS = [["KeyZ","KeyS","KeyX","KeyD","KeyC","KeyV","KeyG","KeyB","KeyH","KeyN","KeyJ","KeyM"],
+  ["KeyQ","Digit2","KeyW","Digit3","KeyE","KeyR","Digit5","KeyT","Digit6","KeyY","Digit7","KeyU","KeyI","Digit9","KeyO","Digit0","KeyP"]];
+let octave = 48, closeUp = false, yaw = 0, pitch = .2, zoom = 1, drag = null;
+const mouse = new THREE.Vector2(), table = new THREE.Plane(new THREE.Vector3(0, 1, 0), -.75);
+const help = document.createElement("div"); help.id = "help";
+
+function autoLineUp() {
+  const [lo, hi] = $("size").value.split(",").map(Number);
+  let whites = 0; for (let n = lo; n <= hi; n++) if (!isBlack(n)) whites++;
+  const half = whites * .0235 / 2;
+  corner = null;
+  build(new THREE.Vector3(-half, .75, -.5), new THREE.Vector3(half, .75, -.5));
+}
+function showHelp() {
+  help.textContent = `Play: Z row and Q row (from C${octave / 12 - 1}), or click keys. [ ] octave. Space pause, Backspace restart, Tab hands, Esc menu, ←→ speed, ↑↓ skip and L loop (Wait mode). Right-drag to look around, scroll to zoom, V close-up.`;
+  const exit = document.createElement("button"); exit.textContent = "Exit"; exit.onclick = () => location.reload();
+  help.append(exit);
+}
+function aim() {
+  const target = new THREE.Vector3(0, closeUp ? .78 : 1.32, -.45), t = Math.tan(camera.fov * Math.PI / 360);
+  const [lo, hi] = $("size").value.split(",").map(Number), width = (hi - lo) / 12 * 7 * .0235 + .4;
+  const far = zoom * (closeUp ? .55 : Math.max(.85 / t, width / 2 / (t * camera.aspect)));
+  const up = closeUp ? Math.max(pitch, .7) : pitch;
+  camera.position.set(Math.sin(yaw) * Math.cos(up), Math.sin(up), Math.cos(yaw) * Math.cos(up)).multiplyScalar(far).add(target);
+  camera.lookAt(target); camera.updateMatrixWorld();
+}
+function resize() {
+  renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); aim();
+}
+function press(id, n) {
+  if (!keys[n] || held.has(id) || !piano) return;
+  typedQueue.push(n); held.set(id, {n, stop: sound(n)});
+}
+function release(id) { const h = held.get(id); if (h && h.stop) h.stop(); held.delete(id); }
+
+function mouseAt(e, click) {
+  mouse.set(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2);
+  ray.setFromCamera(mouse, camera);
+  const from = ray.ray.origin.clone(), forward = ray.ray.direction.clone();
+  if (choosing) {
+    choose(from, forward, click);
+    if (!choosing) autoLineUp();
+  } else if (!piano) {   // lining up: click the back-left corner, then the back-right
+    const spotOn = ray.ray.intersectPlane(table, new THREE.Vector3());
+    if (!spotOn) return;
+    dot.position.copy(spotOn);
+    if (click) {
+      if (!corner) corner = spotOn; else if (spotOn.distanceTo(corner) > .4) build(corner, spotOn);
+    }
+  } else {
+    if (screen !== "game") point(from, forward, click);
+    if (!click) return;
+    ray.set(from, forward);   // point() may have changed the screen
+    if (screen === "game") {
+      const i = ray.intersectObjects(padGroup.children, false)[0];
+      if (i) return tapPads[padGroup.children.indexOf(i.object)].run();
+    } else if (ray.intersectObject(menu.mesh)[0]) return;
+    const hit = ray.intersectObjects(Object.values(keyMesh), false)[0];
+    if (hit) press("mouse", +Object.keys(keyMesh).find(n => keyMesh[n] === hit.object));
+  }
+}
+function keyDown(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const row = ROWS.findIndex(r => r.includes(e.code));
+  const inGame = piano && screen === "game";
+  const actions = {
+    Space: () => inGame && (playing = !playing), Backspace: () => inGame && start(),
+    Tab: () => inGame && (hands = (hands + 1) % 3),
+    Escape: () => { if (choosing) return; if (!piano) autoLineUp(); else show("menu"); },
+    ArrowLeft: () => inGame && faster(-1), ArrowRight: () => inGame && faster(1),
+    ArrowUp: () => inGame && mode === "wait" && rewind(Math.max(-3, now - 5)),
+    ArrowDown: () => inGame && mode === "wait" && rewind(Math.max(-3, now + 5)),
+    KeyL: () => {
+      if (!inGame || mode !== "wait") return;
+      if (loopA === null) loopA = Math.max(0, now);
+      else if (loopB === null && now > loopA + .5) { loopB = now; rewind(loopA - 1); }
+      else loopA = loopB = null;
+    },
+    KeyV: () => { closeUp = !closeUp; aim(); },
+    BracketLeft: () => { octave = Math.max(24, octave - 12); showHelp(); },
+    BracketRight: () => { octave = Math.min(84, octave + 12); showHelp(); },
+  };
+  if (row < 0 && !actions[e.code]) return;
+  e.preventDefault();
+  if (e.repeat) return;
+  if (row >= 0) press(e.code, octave + row * 12 + ROWS[row].indexOf(e.code));
+  else actions[e.code]();
+}
+$("desk").onclick = async () => {
+  desktop = true; $("desk").blur();
+  synth = synth || new AudioContext(); synth.resume();
+  const canvas = renderer.domElement; canvas.className = "desk";
+  renderer.setPixelRatio(Math.min(2, devicePixelRatio)); renderer.setClearColor(0x100a18, 1);
+  document.body.style.overflow = "hidden";
+  document.body.append(canvas, help); showHelp();
+  camera.near = .01; lineUp(); askInstrument(); dot.visible = false;
+  chooser.mesh.position.set(0, 1.32, -.3); chooser.mesh.rotation.set(0, 0, 0); chooser.mesh.visible = placed = true;
+  resize(); addEventListener("resize", resize);
+  addEventListener("keydown", keyDown);
+  addEventListener("keyup", e => release(e.code));
+  addEventListener("blur", () => { for (const id of [...held.keys()]) release(id); });
+  addEventListener("pointerup", () => { drag = null; release("mouse"); });
+  canvas.oncontextmenu = e => e.preventDefault();
+  canvas.onpointerdown = e => { if (e.button === 0) mouseAt(e, true); else drag = e; };
+  canvas.onpointermove = e => {
+    if (!drag) return mouseAt(e, false);
+    yaw = Math.max(-1.3, Math.min(1.3, yaw - (e.clientX - drag.clientX) * .005));
+    pitch = Math.max(-.1, Math.min(1.4, pitch + (e.clientY - drag.clientY) * .005));
+    drag = e; aim();
+  };
+  canvas.onwheel = e => { zoom = Math.max(.35, Math.min(2, zoom * (e.deltaY > 0 ? 1.1 : .9))); aim(); };
+  renderer.setAnimationLoop(ms => { dot.visible = !piano && !choosing; frame(ms); });
+  if (!analyser) await startMic().then(draw).catch(() => {});   // optional on a computer
 };
 </script></body></html>
