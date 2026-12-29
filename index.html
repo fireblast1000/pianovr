@@ -194,36 +194,136 @@ function letter(n, ink) {   // a small square showing the note's name
 const CHAINS = [["wrist", "thumb-metacarpal", "thumb-phalanx-proximal", "thumb-phalanx-distal", "thumb-tip"],
   ...["index", "middle", "ring", "pinky"].map(f => ["wrist", f + "-finger-metacarpal", f + "-finger-phalanx-proximal",
     f + "-finger-phalanx-intermediate", f + "-finger-phalanx-distal", f + "-finger-tip"])];
-const ball = new THREE.SphereGeometry(1, 10, 8), tube = new THREE.CylinderGeometry(1, 1, 1, 10, 1, true);
-const hidden = new THREE.MeshBasicMaterial({colorWrite: false, transparent: true});   // stops parts doubling up
-const skin = new THREE.MeshBasicMaterial({color: 0xdde6ee, transparent: true, opacity: .38, depthWrite: false});
-function handPart(shape) {
-  const part = new THREE.Mesh(shape, hidden), shade = new THREE.Mesh(shape, skin);
-  part.renderOrder = 10; shade.renderOrder = 11; part.add(shade); part.visible = false; scene.add(part);
-  return part;
+// Each hand is rebuilt every frame as smooth tapered tubes: the fingers, plus extra
+// tubes between them that fill in the palm. A depth-only pass merges them into one shape.
+const SIDES = 14, STEPS = 18, CAPS = 4, RINGS = STEPS + 1 + CAPS * 2;
+const hidden = new THREE.MeshBasicMaterial({colorWrite: false, transparent: true});
+const skin = new THREE.MeshBasicMaterial({color: 0xdfe7ee, transparent: true, opacity: .34, depthWrite: false});
+const rim = new THREE.MeshBasicMaterial({color: 0xffffff, transparent: true, opacity: .75, depthWrite: false, side: THREE.BackSide});
+const FILL = [0, 1, 2, 3].flatMap(c => [.25, .5, .75].map(mix => [c, mix]));
+function tubeSet(order, material) {
+  const count = 5 + FILL.length, geometry = new THREE.BufferGeometry(), index = [];
+  geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(count * RINGS * SIDES * 3), 3));
+  for (let t = 0; t < count; t++) for (let r = 0; r < RINGS - 1; r++) for (let k = 0; k < SIDES; k++) {
+    const a = (t * RINGS + r) * SIDES + k, b = (t * RINGS + r) * SIDES + (k + 1) % SIDES;
+    index.push(a, b, a + SIDES, b, b + SIDES, a + SIDES);
+  }
+  geometry.setIndex(index);
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.renderOrder = order; mesh.frustumCulled = false; mesh.visible = false; scene.add(mesh);
+  return mesh;
+}
+const tangent = new THREE.Vector3(), sideways = new THREE.Vector3(), across = new THREE.Vector3(), centre = new THREE.Vector3();
+function writeTube(array, t, points, radii, grow) {
+  const curve = new THREE.CatmullRomCurve3(points);
+  for (let r = 0; r < RINGS; r++) {
+    const u = Math.min(1, Math.max(0, (r - CAPS) / STEPS));
+    const at = u * (points.length - 1), i = Math.min(points.length - 2, Math.floor(at));
+    let radius = radii[i] + (radii[i + 1] - radii[i]) * (at - i) + grow;
+    curve.getPoint(u, centre); curve.getTangent(u, tangent);
+    const cap = r < CAPS ? (CAPS - r) / CAPS : r > CAPS + STEPS ? (r - CAPS - STEPS) / CAPS : 0;
+    if (cap) {            // rounded ends
+      centre.addScaledVector(tangent, (r < CAPS ? -1 : 1) * radius * Math.sin(cap * Math.PI / 2));
+      radius *= Math.cos(cap * Math.PI / 2);
+    }
+    sideways.set(0, 1, 0).cross(tangent);
+    if (sideways.lengthSq() < 1e-6) sideways.set(1, 0, 0);
+    sideways.normalize(); across.crossVectors(tangent, sideways);
+    for (let k = 0; k < SIDES; k++) {
+      const turn = k / SIDES * Math.PI * 2, o = ((t * RINGS + r) * SIDES + k) * 3;
+      const x = Math.cos(turn) * radius, y = Math.sin(turn) * radius;
+      array[o] = centre.x + sideways.x * x + across.x * y;
+      array[o + 1] = centre.y + sideways.y * x + across.y * y;
+      array[o + 2] = centre.z + sideways.z * x + across.z * y;
+    }
+  }
 }
 let ghosts = null;
 function drawHands() {
-  ghosts = ghosts || handModels.map(() => CHAINS.map(chain =>
-    ({balls: chain.map(() => handPart(ball)), tubes: chain.slice(1).map(() => handPart(tube))})));
-  const up = new THREE.Vector3(0, 1, 0), along = new THREE.Vector3();
-  handModels.forEach((hand, h) => CHAINS.forEach((chain, c) => {
-    const joints = chain.map(name => virtual() && hand.visible && hand.joints && hand.joints[name]);
-    const {balls, tubes} = ghosts[h][c];
-    joints.forEach((j, i) => {
-      balls[i].visible = !!(j && j.visible);
-      if (!balls[i].visible) return;
-      j.getWorldPosition(balls[i].position); balls[i].scale.setScalar(j.jointRadius || .008);
+  ghosts = ghosts || handModels.map(() => [tubeSet(10, hidden), tubeSet(11, skin), tubeSet(12, rim)]);
+  handModels.forEach((hand, h) => {
+    const chains = CHAINS.map(chain => chain.map(name => {
+      const j = virtual() && hand.visible && hand.joints && hand.joints[name];
+      return j && j.visible ? {p: j.getWorldPosition(new THREE.Vector3()), r: j.jointRadius || .008} : null;
+    }));
+    const whole = chains.every(c => c.every(Boolean));
+    for (const mesh of ghosts[h]) mesh.visible = whole;
+    if (!whole) return;
+    const tubes = chains.map(c => [c.map(j => j.p), c.map((j, i) => i ? j.r : j.r * .85)]);
+    for (const [c, mix] of FILL) {       // webbing and palm
+      const a = chains[c], b = chains[c + 1], points = [0, 1, 2].map(i => a[i].p.clone().lerp(b[i].p, mix));
+      tubes.push([points, [0, 1, 2].map(i => (i ? Math.min(a[i].r, b[i].r) : a[i].r * .85) * (c ? .95 : .7))]);
+    }
+    ghosts[h].forEach((mesh, layer) => {
+      const position = mesh.geometry.attributes.position;
+      tubes.forEach(([points, radii], t) => writeTube(position.array, t, points, radii, layer === 2 ? .0013 : 0));
+      position.needsUpdate = true;
     });
-    tubes.forEach((t, i) => {
-      t.visible = balls[i].visible && balls[i + 1].visible;
-      if (!t.visible) return;
-      along.subVectors(balls[i + 1].position, balls[i].position);
-      const length = along.length(), r = (balls[i].scale.x + balls[i + 1].scale.x) / 2;
-      t.position.copy(balls[i].position).addScaledVector(along, .5);
-      t.quaternion.setFromUnitVectors(up, along.normalize()); t.scale.set(r, length, r);
-    });
-  }));
+  });
+}
+
+// ---------- MIDI cable ----------
+let midiQueue = [], midiNames = null;   // names of what's plugged in, "" if nothing
+async function startMidi() {
+  if (midiNames) return;
+  try {
+    const access = await navigator.requestMIDIAccess();
+    const connect = () => {
+      const inputs = [...access.inputs.values()];
+      for (const input of inputs) input.onmidimessage = e => {
+        const [type, note, speed] = e.data;
+        if ((type & 0xf0) === 0x90 && speed) midiQueue.push(note);
+      };
+      midiNames = inputs.map(i => i.name).join(", "); draw();
+    };
+    access.onstatechange = connect; connect();
+  } catch (e) { midiNames = ""; draw(); }
+}
+// ---------- first question: what are you playing? ----------
+let choosing = false, placed = false, chosen = null;
+const CHOICES = [["I have a piano", "it listens through the microphone", "Microphone"],
+  ["I have a MIDI keyboard", "connected with a cable", "MIDI"],
+  ["No piano", "use the digital keys on a table", "Virtual keys"]];
+const chooser = canvasPanel(.6, .45, 1024, 768);
+chooser.mesh.visible = false; scene.add(chooser.mesh);
+function drawChooser(over) {
+  const c = chooser.c;
+  c.fillStyle = "#1d0a27"; c.fillRect(0, 0, 1024, 768);
+  c.textAlign = "center"; c.fillStyle = "#fff"; c.font = "bold 60px sans-serif"; c.fillText("What are you playing?", 512, 110);
+  CHOICES.forEach(([title, detail], i) => {
+    const y = 170 + i * 180;
+    c.fillStyle = i === over ? "#d36cf0" : "#5a2a6e"; c.fillRect(112, y, 800, 150);
+    c.fillStyle = "#fff"; c.font = "bold 52px sans-serif"; c.fillText(title, 512, y + 68);
+    c.font = "34px sans-serif"; c.fillText(detail, 512, y + 118);
+  });
+  c.fillStyle = "#ccc"; c.font = "30px sans-serif"; c.fillText("Point and pull the trigger, or pinch", 512, 735);
+  chooser.mesh.material.map.needsUpdate = true;
+}
+function askInstrument() { choosing = true; placed = false; chosen = null; chooser.mesh.visible = false; drawChooser(null); }
+function placeChooser() {   // in front of wherever you are looking when you start
+  const head = renderer.xr.getCamera(), at = head.getWorldPosition(new THREE.Vector3());
+  if (at.y < .3) return;
+  const ahead = new THREE.Vector3(0, 0, -1).applyQuaternion(head.getWorldQuaternion(new THREE.Quaternion()));
+  ahead.y = 0; ahead.normalize();
+  chooser.mesh.position.copy(at).addScaledVector(ahead, .75); chooser.mesh.position.y -= .1;
+  chooser.mesh.lookAt(at.x, chooser.mesh.position.y, at.z);
+  chooser.mesh.visible = placed = true;
+}
+function choose(from, forward, click) {
+  ray.set(from, forward);
+  const found = chooser.mesh.visible && ray.intersectObject(chooser.mesh)[0];
+  let over = null;
+  if (found) {
+    const px = found.uv.x * 1024, py = (1 - found.uv.y) * 768;
+    const i = Math.floor((py - 170) / 180);
+    if (px > 112 && px < 912 && i >= 0 && i < 3 && py - 170 - i * 180 < 150) over = i;
+  }
+  if (over !== chosen) { chosen = over; drawChooser(over); }
+  if (click && over !== null) {
+    settings.listen = CHOICES[over][2]; save();
+    if (settings.listen === "MIDI") startMidi();
+    choosing = false; chooser.mesh.visible = false;
+  }
 }
 
 // ---------- virtual keyboard: tap a table, tracked by your fingertips ----------
@@ -231,9 +331,11 @@ const TIPS = ["thumb-tip", "index-finger-tip", "middle-finger-tip", "ring-finger
 const KNUCKLES = ["thumb-metacarpal", "index-finger-phalanx-proximal", "middle-finger-phalanx-proximal",
   "ring-finger-phalanx-proximal", "pinky-finger-phalanx-proximal"];
 // how far (m) a finger must tap, and how fast (m/s). Resting your hand is slower than this
-const TOUCH = {Low: {far: .009, fast: .2}, Normal: {far: .006, fast: .12}, High: {far: .004, fast: .07}};
+const TOUCH = {Low: {far: .009, fast: .2, reach: .01}, Normal: {far: .006, fast: .12, reach: .014},
+  High: {far: .004, fast: .07, reach: .022}};
 let measureAt = null;   // when to read the table height
 const handModels = [0, 1].map(i => { const h = renderer.xr.getHand(i); scene.add(h); return h; });
+const lastTap = [{at: -9, strength: 0}, {at: -9, strength: 0}];
 const fingers = Array.from({length: 10}, () => {
   const marker = new THREE.Mesh(new THREE.SphereGeometry(.005), solid(0xffffff));
   marker.visible = false; scene.add(marker);
@@ -312,13 +414,13 @@ function sound(n) {
 }
 function lift(f) {
   if (f.stop) f.stop();
-  f.down = false; f.poke = false; f.key = null; f.stop = null; f.past = [];
+  f.down = false; f.poke = false; f.pending = null; f.key = null; f.stop = null; f.past = [];
 }
 const spot = new THREE.Vector3();
 // A press is a finger moving on its own: flicking down from its knuckle, or poking
 // out below the other fingers. A whole flat hand moving down plays nothing.
 function touch(t) {
-  presses = new Set();
+  presses = new Set(midiQueue); midiQueue = [];
   const surface = settings.height / 100;
   const tracked = handModels.some(h => h.visible);
   board.visible = virtual(); board.position.y = surface;
@@ -364,19 +466,39 @@ function touch(t) {
       if (y > .012) f.armed = true;
       const others = four.filter(o => o !== r).map(o => o.y).sort((a, b) => a - b);
       const need = TOUCH[settings.touch];
-      const flick = r.drop - shared > need.far && r.flickSpeed > need.fast && y < .03;
+      const flick = r.drop - shared > need.far && r.flickSpeed > need.fast && y < need.reach;
       const poke = i > 0 && f.armed && y < .008 && r.fallSpeed > need.fast &&
         others.length === 3 && others[1] - y > .015;
-      if (!(flick || poke) || y < -.06) continue;
-      f.armed = false; f.low = r.bend;
-      const pad = padGroup.visible && tapPads.find(b => Math.abs(p.x - b.x) < .035 && Math.abs(p.z - b.z) < .021);
-      const n = pad || !virtual() ? null : keyAt(p.x, p.z);
-      if (!pad && n === null) continue;
-      f.down = true; f.poke = !flick; f.past = [];
-      if (pad) { pad.run(); continue; }
-      f.key = n; presses.add(n); f.stop = sound(n);
+      if ((flick || poke) && y > -.06) {
+        const strength = Math.max(r.drop - shared, poke ? need.far : 0);
+        // a finger dragged along by a stronger one that just tapped is ignored
+        if (!f.pending && t - lastTap[h].at < .14 && strength < lastTap[h].strength * .65) { f.armed = false; continue; }
+        f.pending = f.pending || {at: t, strength: 0, y: 9};
+        f.pending.strength = Math.max(f.pending.strength, strength);
+        f.pending.poke = !flick;
+      }
+      if (f.pending && y < f.pending.y) Object.assign(f.pending, {y, x: p.x, z: p.z});
     }
+    decide(h, t);
   });
+}
+// wait a moment, then let only the finger(s) that moved most and went lowest play
+function decide(h, t) {
+  const waiting = fingers.slice(h * 5, h * 5 + 5).filter(f => f.pending);
+  if (!waiting.length || t - Math.min(...waiting.map(f => f.pending.at)) < .045) return;
+  const strongest = Math.max(...waiting.map(f => f.pending.strength));
+  const lowest = Math.min(...waiting.map(f => f.pending.y));
+  lastTap[h] = {at: t, strength: strongest};
+  for (const f of waiting) {
+    const tap = f.pending; f.pending = null; f.armed = false;
+    if (tap.strength < strongest * .65 || tap.y > lowest + .008) { f.past = []; continue; }
+    const pad = padGroup.visible && tapPads.find(b => Math.abs(tap.x - b.x) < .035 && Math.abs(tap.z - b.z) < .021);
+    const n = pad || !virtual() ? null : keyAt(tap.x, tap.z);
+    if (!pad && n === null) continue;
+    f.down = true; f.poke = tap.poke; f.past = [];
+    if (pad) { pad.run(); continue; }
+    f.key = n; presses.add(n); f.stop = sound(n);
+  }
 }
 function lightKeys() {
   const wanted = {};
@@ -508,10 +630,11 @@ function draw() {
     button("Wait for me", 340, () => { mode = "wait"; show("songs"); });
     button("Line up piano again", 450, lineUp);
     button("Settings", 560, () => show("settings"));
-    if (!analyser && !virtual()) text("Microphone is off", 710, 36);
+    if (!analyser && settings.listen === "Microphone") text("Microphone is off", 710, 36);
+    if (settings.listen === "MIDI") text(midiNames ? `MIDI: ${midiNames}` : "No MIDI keyboard found", 710, 36);
   } else if (screen === "settings") {
     text("Settings", 100, 64);
-    button(`Listen with: ${settings.listen}`, 140, () => change("listen", ["Microphone", "Virtual keys"]));
+    button(`Listen with: ${settings.listen}`, 140, () => { change("listen", ["Microphone", "MIDI", "Virtual keys"]); if (settings.listen === "MIDI") startMidi(); });
     if (virtual()) button(`Tap sensitivity: ${settings.touch}`, 228, () => change("touch", Object.keys(TOUCH)));
     else button(`Mic delay: ${settings.delay.toFixed(2)} s`, 228, () => change("delay", DELAYS));
     button(measureAt === null ? `Set table height (${settings.height} cm)` : "Rest fingers on table...", 316,
@@ -559,13 +682,18 @@ function point(at, forward, click) {   // aim at a menu button
   if (click && over !== null) { const run = buttonsOnMenu[over].run; hover = null; run(); }
 }
 function controls(dt) {
-  dot.visible = !piano;
+  dot.visible = !piano && !choosing;
+  if (choosing && !placed) placeChooser();
   for (const pad of pads) {
     const {src, held} = pad.userData;
     pad.ray.visible = false;
     const pinched = pad.pinched; pad.pinched = false;
     if (src && src.hand) {                  // bare hands: point and pinch in menus
-      if (piano && screen !== "game") {
+      if (choosing) {
+        pad.ray.visible = true;
+        choose(pad.getWorldPosition(new THREE.Vector3()),
+          new THREE.Vector3(0, 0, -1).applyQuaternion(pad.getWorldQuaternion(new THREE.Quaternion())), pinched);
+      } else if (piano && screen !== "game") {
         pad.ray.visible = true;
         point(pad.getWorldPosition(new THREE.Vector3()),
           new THREE.Vector3(0, 0, -1).applyQuaternion(pad.getWorldQuaternion(new THREE.Quaternion())), pinched);
@@ -581,7 +709,10 @@ function controls(dt) {
     const flickX = Math.abs(x) > .7 && Math.abs(x) > Math.abs(y);
     const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(pad.getWorldQuaternion(new THREE.Quaternion()));
     const at = pad.getWorldPosition(new THREE.Vector3());
-    if (!piano) {
+    if (choosing) {
+      pad.ray.visible = true;
+      choose(at, forward, hit(0));
+    } else if (!piano) {
       if (Math.abs(y) > .3) reach = Math.min(.5, Math.max(0, reach - y * .1 * dt));
       dot.position.copy(at).addScaledVector(forward, reach);
       if (hit(0)) {
@@ -620,15 +751,16 @@ function game(dt, t) {
       if (waiting.length) next = Math.min(next, Math.max(now, Math.min(...waiting.map(b => b.s))));
     }
     now = next;
-    const delay = virtual() ? .05 : settings.delay;   // tracking lags much less than a mic
-    if (virtual() || analyser) {
-      if (!virtual()) analyser.getFloatFrequencyData(spectrum);
+    const keyed = virtual() || settings.listen === "MIDI";   // presses arrive as keys, not sound
+    const delay = virtual() ? .09 : keyed ? .02 : settings.delay;
+    if (keyed || analyser) {
+      if (!keyed) analyser.getFloatFrequencyData(spectrum);
       const results = {};
       for (const b of blocks) {
         if (b.judged || !active(b)) continue;
         // listen a little before and after the note reaches the keys
         if (b.s - now > (EARLY - delay) * rate) continue;
-        if (!(b.n in results)) results[b.n] = virtual() ? presses.has(b.n) : heard(b.n, t);
+        if (!(b.n in results)) results[b.n] = keyed ? presses.has(b.n) : heard(b.n, t);
         const ready = mode === "follow" || b.s - now < .15;
         if (results[b.n] && ready) {
           b.hit = b.judged = true; used[b.n] = t; results[b.n] = false;
@@ -680,6 +812,7 @@ $("go").onclick = async () => {
   if (!analyser) await startMic().catch(e => $("status").textContent = "No microphone: " + e.message);
   const session = await navigator.xr.requestSession("immersive-ar", {requiredFeatures: ["local-floor"], optionalFeatures: ["hand-tracking"]});
   lineUp();
+  askInstrument();
   renderer.xr.setReferenceSpaceType("local-floor");
   await renderer.xr.setSession(session);
   renderer.setAnimationLoop(frame);
