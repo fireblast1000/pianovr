@@ -22,6 +22,7 @@ canvas.desk{position:fixed;inset:0;touch-action:none}
 <li>Virtual keys (turn on in Settings): line up on a table, put the controllers down and tap the keys. The pads left of the keyboard pause, restart and change speed. First use Set table height in Settings. Touch a key to play it and lift to let go.</li>
 <li>In a song: <b>X/A</b> pause, <b>Y/B</b> restart, <b>trigger</b> change hands, stick left/right speed, <b>stick click</b> menu.</li>
 <li>Wait mode only: <b>grip</b> loop start/end/off, stick up/down skip.</li>
+<li>Piano sound: <a href="https://github.com/sfzinstruments/SalamanderGrandPiano" style="color:#d36cf0">Salamander Grand Piano</a> by Alexander Holm, CC BY 3.0.</li>
 </ul>
 <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
 <script>
@@ -335,7 +336,7 @@ function choose(from, forward, click) {
 // ---------- virtual keyboard: tap a table, tracked by your fingertips ----------
 const TIPS = ["thumb-tip", "index-finger-tip", "middle-finger-tip", "ring-finger-tip", "pinky-finger-tip"];
 // how close (m) a fingertip must get to the table to press. Speed doesn't matter
-const TOUCH = {Low: .005, Normal: .007, High: .011};
+const TOUCH = {Low: .006, Normal: .01, High: .015};
 let measureAt = null;   // when to read the table height
 const handModels = [0, 1].map(i => { const h = renderer.xr.getHand(i); scene.add(h); return h; });
 const fingers = Array.from({length: 10}, () => {
@@ -343,7 +344,7 @@ const fingers = Array.from({length: 10}, () => {
   marker.visible = false; scene.add(marker);
   const shadow = new THREE.Mesh(new THREE.CircleGeometry(1, 20), solid(0x00ccff));
   shadow.visible = false; shadow.renderOrder = 2; shadow.material.depthTest = false; scene.add(shadow);
-  return {marker, shadow, armed: false, down: false, key: null, stop: null};
+  return {marker, shadow, high: -9, low: 0, down: false, key: null, stop: null};
 });
 let backdrop = null, beats = [], board = null, tapPads = [], padGroup = null, keyMesh = {}, keyLength = .15, synth = null;
 let presses = new Set();   // keys tapped during this frame
@@ -406,8 +407,27 @@ function keyAt(x, z) {
   }
   return found === undefined ? null : found;
 }
+// recorded grand piano (Salamander, by Alexander Holm, CC BY 3.0), one note in every three
+const samples = {};
+function loadPiano() {
+  for (let n = 21; n <= 108; n += 3) {
+    if (samples[n]) continue;
+    const name = {0: "C", 3: "Ds", 6: "Fs", 9: "A"}[n % 12] + (Math.floor(n / 12) - 1);
+    fetch(`https://tonejs.github.io/audio/salamander/${name}.mp3`)
+      .then(r => { if (!r.ok) throw Error(r.status); return r.arrayBuffer(); })
+      .then(data => synth.decodeAudioData(data)).then(b => samples[n] = b).catch(() => {});
+  }
+}
 function sound(n) {
   if (!synth) return null;
+  const base = 21 + 3 * Math.round((n - 21) / 3);
+  if (samples[base]) {
+    const source = synth.createBufferSource(), volume = synth.createGain();
+    source.buffer = samples[base]; source.playbackRate.value = 2 ** ((n - base) / 12);
+    volume.gain.value = .7;
+    source.connect(volume).connect(synth.destination); source.start();
+    return () => { volume.gain.setTargetAtTime(0, synth.currentTime, .08); source.stop(synth.currentTime + .6); };
+  }
   const o = synth.createOscillator(), gain = synth.createGain(), at = synth.currentTime;
   o.type = "triangle"; o.frequency.value = 440 * 2 ** ((n - 69) / 12);
   gain.gain.setValueAtTime(.2, at); gain.gain.exponentialRampToValueAtTime(.001, at + 2);
@@ -428,11 +448,11 @@ function touch(t) {
   padGroup.visible = screen === "game" && tracked; padGroup.position.y = surface;
   piano.updateMatrixWorld(true);
   if (measureAt !== null) return measure(t);
-  const press = TOUCH[settings.touch], clear = press + .008;   // the gap stops shaky tracking re-pressing
+  const press = TOUCH[settings.touch];
   handModels.forEach((hand, h) => TIPS.forEach((name, i) => {
     const f = fingers[h * 5 + i], tip = hand.joints && hand.joints[name];
     if (!hand.visible || !tip || !tip.visible || !(virtual() || padGroup.visible)) {
-      lift(f); f.armed = false; f.marker.visible = f.shadow.visible = false; return;
+      lift(f); f.high = -9; f.marker.visible = f.shadow.visible = false; return;
     }
     tip.getWorldPosition(f.marker.position); f.marker.visible = true;
     const p = piano.worldToLocal(f.marker.position.clone());
@@ -444,14 +464,20 @@ function touch(t) {
     f.shadow.quaternion.copy(piano.quaternion); f.shadow.rotateX(-Math.PI / 2);
     f.shadow.scale.setScalar(.003 + Math.max(0, y) * .12);
     f.shadow.material.opacity = .7;
-    if (f.down) { if (y > clear) lift(f); return; }
-    if (y > clear) f.armed = true;
-    if (!f.armed || y > press || y < -.06) return;
-    f.armed = false;
+    // a small lift lets go and a small dip presses again, so repeated notes are easy,
+    // while a resting or slightly shaky finger does nothing new
+    if (f.down) {
+      f.low = Math.min(f.low, y);
+      if (y > f.low + .006 || y > press + .012) { lift(f); f.high = y; }
+      return;
+    }
+    f.high = Math.max(f.high, y);
+    if (y > press || y < -.06 || f.high - y < .004) return;
+    f.high = y;
     const pad = padGroup.visible && tapPads.find(b => Math.abs(p.x - b.x) < .035 && Math.abs(p.z - b.z) < .021);
     const n = pad || !virtual() ? null : keyAt(p.x, p.z);
     if (!pad && n === null) return;
-    f.down = true;
+    f.down = true; f.low = y;
     if (pad) return pad.run();
     f.key = n; presses.add(n); f.stop = sound(n);
   }));
@@ -767,7 +793,7 @@ function frame(ms) {
 $("go").onclick = async () => {
   if (!navigator.xr || !await navigator.xr.isSessionSupported("immersive-ar"))
     return $("status").textContent = "Open this page in the Quest browser to start.";
-  synth = synth || new AudioContext(); synth.resume();
+  synth = synth || new AudioContext(); synth.resume(); loadPiano();
   if (!analyser) await startMic().catch(e => $("status").textContent = "No microphone: " + e.message);
   const session = await navigator.xr.requestSession("immersive-ar", {requiredFeatures: ["local-floor"], optionalFeatures: ["hand-tracking"]});
   lineUp();
@@ -869,7 +895,7 @@ function keyDown(e) {
 }
 $("desk").onclick = async () => {
   desktop = true; $("desk").blur();
-  synth = synth || new AudioContext(); synth.resume();
+  synth = synth || new AudioContext(); synth.resume(); loadPiano();
   const canvas = renderer.domElement; canvas.className = "desk";
   renderer.setPixelRatio(Math.min(2, devicePixelRatio)); renderer.setClearColor(0x100a18, 1);
   document.body.style.overflow = "hidden";
