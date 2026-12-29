@@ -23,6 +23,7 @@ canvas.desk{position:fixed;inset:0;touch-action:none}
 <li>In a song: <b>X/A</b> pause, <b>Y/B</b> restart, <b>trigger</b> change hands, stick left/right speed, <b>stick click</b> menu.</li>
 <li>Wait mode only: <b>grip</b> loop start/end/off, stick up/down skip.</li>
 <li>Piano sound: <a href="https://github.com/sfzinstruments/SalamanderGrandPiano" style="color:#d36cf0">Salamander Grand Piano</a> by Alexander Holm, CC BY 3.0.</li>
+<li>Grand piano photo: <a href="https://commons.wikimedia.org/wiki/File:Steinway_%26_Sons_concert_grand_piano,_model_D-274,_manufactured_at_Steinway%27s_factory_in_Hamburg,_Germany_cropped.jpg" style="color:#d36cf0">Steinway D-274, Wikimedia Commons</a> (author and licence on that page).</li>
 </ul>
 <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
 <script>
@@ -293,8 +294,39 @@ const CHOICES = [["I have a piano", "it listens through the microphone", "Microp
   ["No piano", "use the digital keys on a table", "Virtual keys"]];
 const chooser = canvasPanel(.6, .45, 1024, 768);
 chooser.mesh.visible = false; scene.add(chooser.mesh);
-// optional: a photo of your own called clp825.jpg beside this page replaces the middle drawing
-const photo = new Image(); photo.onload = () => drawChooser(chosen); photo.src = "clp825.jpg";
+// photos for the first two choices. Your own grand.jpg or clp825.jpg beside this page wins
+function loadPhoto(...sources) {
+  const img = new Image();
+  img.crossOrigin = "anonymous";   // without this a photo from another site cannot be used in VR
+  img.onload = () => drawChooser(chosen);
+  img.onerror = () => { if (sources.length) img.src = sources.shift(); };
+  img.src = sources.shift();
+  return img;
+}
+const photos = [loadPhoto("grand.jpg", "https://upload.wikimedia.org/wikipedia/commons/thumb/9/97/Steinway_%26_Sons_concert_grand_piano,_model_D-274,_manufactured_at_Steinway%27s_factory_in_Hamburg,_Germany_cropped.jpg/500px-Steinway_%26_Sons_concert_grand_piano,_model_D-274,_manufactured_at_Steinway%27s_factory_in_Hamburg,_Germany_cropped.jpg"), loadPhoto("clp825.jpg")];
+// third choice: a picture rendered from the app's own kind of virtual keys, with falling notes
+function renderVirtual() {
+  const out = document.createElement("canvas"); out.width = 560; out.height = 500;
+  const r = new THREE.WebGLRenderer({antialias: true}); r.setSize(560, 500, false); r.setClearColor(0x100a18);
+  const world = new THREE.Scene(), view = new THREE.PerspectiveCamera(42, 560 / 500, .1, 50);
+  view.position.set(0, 5.2, 7.2); view.lookAt(0, .6, -.6);
+  const add = (w, h, d, color, x, y, z) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshBasicMaterial({color}));
+    m.position.set(x, y, z); world.add(m); return m;
+  };
+  add(12, .3, 6, 0x6d442c, 0, -.45, .3);                      // table
+  for (let i = 0; i < 10; i++) {
+    add(.92, .25, 3, 0xf6f4ee, i - 4.5, -.12, 1);             // white keys
+    if ([0, 1, 3, 4, 5].includes(i % 7) && i < 9) add(.55, .3, 1.9, 0x1b1b1f, i - 4, .08, .45);
+  }
+  for (const [x, z, len] of [[-3.5, -1.6, 1.4], [-.5, -3, 2], [1.5, -1.2, .9], [3.5, -3.6, 1.5]])
+    add(.8, .25, len, 0xd36cf0, x, .25, z);
+  r.render(world, view);
+  out.getContext("2d").drawImage(r.domElement, 0, 0);   // copy before the renderer is thrown away
+  r.dispose(); r.forceContextLoss();
+  return out;
+}
+let virtualPicture = null;
 function wrap(c, words, x, y, max, step) {
   let line = "";
   for (const word of words.split(" ")) {
@@ -312,8 +344,11 @@ function picture(c, i, x, y) {
     for (let k = 1; k < 14; k++) fill("#555", left + k * w, top, 1, height);
     for (let k = 1; k < 14; k++) if (![3, 0].includes(k % 7)) fill("#111", left + k * w - w * .3, top, w * .6, height * .6);
   };
-  if (i === 1 && photo.complete && photo.naturalWidth) {
-    const k = Math.min(280 / photo.naturalWidth, 250 / photo.naturalHeight), w = photo.naturalWidth * k, h = photo.naturalHeight * k;
+  if (i === 2) return c.drawImage(virtualPicture ||= renderVirtual(), x, y, 280, 250);
+  const photo = photos[i];
+  if (photo.complete && photo.naturalWidth) {   // the drawings below show until a photo has loaded
+    c.fillStyle = "#fff"; c.fillRect(x, y, 280, 250);
+    const k = Math.min(270 / photo.naturalWidth, 240 / photo.naturalHeight), w = photo.naturalWidth * k, h = photo.naturalHeight * k;
     return c.drawImage(photo, x + (280 - w) / 2, y + (250 - h) / 2, w, h);
   }
   c.save(); c.translate(x, y);
@@ -328,13 +363,6 @@ function picture(c, i, x, y) {
     fill("#2a2428", 41, 190, 198, 14); fill("#17131a", 105, 204, 70, 24);
     for (const px of [120, 137, 154]) fill("#c9a94e", px, 222, 7, 12);
     keyRow(41, 108, 198, 34);
-  } else {                  // keys lying on a table, with a tapping finger
-    fill("#8a5a3c", 10, 170, 260, 18); fill("#6d442c", 30, 188, 14, 50); fill("#6d442c", 236, 188, 14, 50);
-    keyRow(40, 135, 200, 35);
-    c.strokeStyle = "#e8b08a"; c.lineWidth = 26; c.lineCap = "round";
-    c.beginPath(); c.moveTo(215, 35); c.lineTo(165, 135); c.stroke();
-    c.strokeStyle = "#a94cc4"; c.lineWidth = 4;
-    for (const r of [22, 36]) { c.beginPath(); c.arc(158, 147, r, Math.PI * 1.05, Math.PI * 1.5); c.stroke(); }
   }
   c.restore();
 }
