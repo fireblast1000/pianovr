@@ -293,15 +293,62 @@ const CHOICES = [["I have a piano", "it listens through the microphone", "Microp
   ["No piano", "use the digital keys on a table", "Virtual keys"]];
 const chooser = canvasPanel(.6, .45, 1024, 768);
 chooser.mesh.visible = false; scene.add(chooser.mesh);
+// optional: a photo of your own called clp825.jpg beside this page replaces the middle drawing
+const photo = new Image(); photo.onload = () => drawChooser(chosen); photo.src = "clp825.jpg";
+function wrap(c, words, x, y, max, step) {
+  let line = "";
+  for (const word of words.split(" ")) {
+    if (line && c.measureText(line + " " + word).width > max) { c.fillText(line, x, y); line = word; y += step; }
+    else line = line ? line + " " + word : word;
+  }
+  c.fillText(line, x, y);
+}
+// a 280 x 250 drawing for each choice
+function picture(c, i, x, y) {
+  const fill = (color, ...r) => { c.fillStyle = color; c.fillRect(...r); };
+  const keyRow = (left, top, width, height) => {
+    fill("#fff", left, top, width, height);
+    const w = width / 14;
+    for (let k = 1; k < 14; k++) fill("#555", left + k * w, top, 1, height);
+    for (let k = 1; k < 14; k++) if (![3, 0].includes(k % 7)) fill("#111", left + k * w - w * .3, top, w * .6, height * .6);
+  };
+  if (i === 1 && photo.complete && photo.naturalWidth) {
+    const k = Math.min(280 / photo.naturalWidth, 250 / photo.naturalHeight), w = photo.naturalWidth * k, h = photo.naturalHeight * k;
+    return c.drawImage(photo, x + (280 - w) / 2, y + (250 - h) / 2, w, h);
+  }
+  c.save(); c.translate(x, y);
+  if (i === 0) {            // grand piano: curved body, raised lid, three legs
+    for (const lx of [45, 140, 225]) fill("#17131a", lx, 150, 12, 75);
+    c.fillStyle = "#17131a"; c.beginPath(); c.moveTo(30, 120); c.lineTo(250, 120); c.lineTo(250, 160); c.lineTo(30, 160); c.fill();
+    c.beginPath(); c.moveTo(35, 118); c.bezierCurveTo(60, 20, 130, 15, 160, 60); c.bezierCurveTo(185, 95, 240, 40, 250, 118); c.fill();
+    c.strokeStyle = "#17131a"; c.lineWidth = 4; c.beginPath(); c.moveTo(180, 105); c.lineTo(205, 70); c.stroke();
+    keyRow(30, 160, 220, 24);
+  } else if (i === 1) {     // digital piano in a slim cabinet
+    fill("#2a2428", 25, 80, 230, 28); fill("#17131a", 25, 108, 16, 125); fill("#17131a", 239, 108, 16, 125);
+    fill("#2a2428", 41, 190, 198, 14); fill("#17131a", 105, 204, 70, 24);
+    for (const px of [120, 137, 154]) fill("#c9a94e", px, 222, 7, 12);
+    keyRow(41, 108, 198, 34);
+  } else {                  // keys lying on a table, with a tapping finger
+    fill("#8a5a3c", 10, 170, 260, 18); fill("#6d442c", 30, 188, 14, 50); fill("#6d442c", 236, 188, 14, 50);
+    keyRow(40, 135, 200, 35);
+    c.strokeStyle = "#e8b08a"; c.lineWidth = 26; c.lineCap = "round";
+    c.beginPath(); c.moveTo(215, 35); c.lineTo(165, 135); c.stroke();
+    c.strokeStyle = "#a94cc4"; c.lineWidth = 4;
+    for (const r of [22, 36]) { c.beginPath(); c.arc(158, 147, r, Math.PI * 1.05, Math.PI * 1.5); c.stroke(); }
+  }
+  c.restore();
+}
 function drawChooser(over) {
   const c = chooser.c;
   c.fillStyle = "#1d0a27"; c.fillRect(0, 0, 1024, 768);
   c.textAlign = "center"; c.fillStyle = "#fff"; c.font = "bold 60px sans-serif"; c.fillText("What are you playing?", 512, 110);
   CHOICES.forEach(([title, detail], i) => {
-    const y = 170 + i * 180;
-    c.fillStyle = i === over ? "#d36cf0" : "#5a2a6e"; c.fillRect(112, y, 800, 150);
-    c.fillStyle = "#fff"; c.font = "bold 52px sans-serif"; c.fillText(title, 512, y + 68);
-    c.font = "34px sans-serif"; c.fillText(detail, 512, y + 118);
+    const x = 22 + i * 335, mid = x + 155;
+    c.fillStyle = i === over ? "#d36cf0" : "#5a2a6e"; c.fillRect(x, 170, 310, 500);
+    c.fillStyle = "#f3eafa"; c.fillRect(x + 15, 185, 280, 250);
+    picture(c, i, x + 15, 185);
+    c.fillStyle = "#fff"; c.font = "bold 36px sans-serif"; wrap(c, title, mid, 488, 280, 42);
+    c.font = "26px sans-serif"; wrap(c, detail, mid, 590, 270, 32);
   });
   c.fillStyle = "#ccc"; c.font = "30px sans-serif"; c.fillText("Point and pull the trigger, or pinch", 512, 735);
   chooser.mesh.material.map.needsUpdate = true;
@@ -322,8 +369,8 @@ function choose(from, forward, click) {
   let over = null;
   if (found) {
     const px = found.uv.x * 1024, py = (1 - found.uv.y) * 768;
-    const i = Math.floor((py - 170) / 180);
-    if (px > 112 && px < 912 && i >= 0 && i < 3 && py - 170 - i * 180 < 150) over = i;
+    const i = Math.floor((px - 22) / 335);
+    if (py > 170 && py < 670 && i >= 0 && i < 3 && px - 22 - i * 335 < 310) over = i;
   }
   if (over !== chosen) { chosen = over; drawChooser(over); }
   if (click && over !== null) {
@@ -596,6 +643,7 @@ async function load(name) {
 
 // ---------- menus ----------
 function draw() {
+  if (desktop) { for (const id of [...held.keys()]) release(id); showHelp(); }
   const c = menu.c; buttonsOnMenu = [];
   c.fillStyle = "#14001c"; c.fillRect(0, 0, menu.w, menu.h);
   c.textAlign = "center";
@@ -784,7 +832,7 @@ function frame(ms) {
   if (desktop) { typed = new Set(typedQueue); typedQueue = []; } else controls(dt);
   if (piano) {
     touch(ms / 1000); lightKeys();
-    if (desktop) { padGroup.visible = screen === "game"; }
+    if (desktop) { padGroup.visible = virtual() && screen === "game"; }
   }
   drawHands();
   if (piano && screen === "game") game(dt, ms / 1000);
@@ -819,7 +867,8 @@ function autoLineUp() {
   build(new THREE.Vector3(-half, .75, -.5), new THREE.Vector3(half, .75, -.5));
 }
 function showHelp() {
-  help.textContent = `Play: Z row and Q row (from C${octave / 12 - 1}), or click the virtual keys. [ ] octave. Space pause, Backspace restart, Tab hands, Esc menu, ←→ speed, ↑↓ skip and L loop (Wait mode). Right-drag to look around, scroll to zoom, V close-up.`;
+  const playKeys = virtual() ? `Play: Z row and Q row (from C${octave / 12 - 1}), or click the keys. [ ] octave. ` : "";
+  help.textContent = `${playKeys}Space pause, Backspace restart, Tab hands, Esc menu, ←→ speed, ↑↓ skip and L loop (Wait mode). Right-drag to look around, scroll to zoom, V close-up.`;
   const exit = document.createElement("button"); exit.textContent = "Exit"; exit.onclick = () => location.reload();
   help.append(exit);
 }
@@ -835,7 +884,7 @@ function resize() {
   renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); aim();
 }
 function press(id, n) {
-  if (!keys[n] || held.has(id) || !piano) return;
+  if (!virtual() || !keys[n] || held.has(id) || !piano || choosing) return;
   typedQueue.push(n); held.set(id, {n, stop: sound(n)});
 }
 function release(id) { const h = held.get(id); if (h && h.stop) h.stop(); held.delete(id); }
@@ -859,7 +908,7 @@ function mouseAt(e, click) {
     if (!click) return;
     ray.set(from, forward);   // point() may have changed the screen
     if (screen === "game") {
-      const i = ray.intersectObjects(padGroup.children, false)[0];
+      const i = padGroup.visible && ray.intersectObjects(padGroup.children, false)[0];
       if (i) return tapPads[padGroup.children.indexOf(i.object)].run();
     } else if (ray.intersectObject(menu.mesh)[0]) return;
     const hit = board.visible && ray.intersectObjects(Object.values(keyMesh), false)[0];
@@ -887,6 +936,7 @@ function keyDown(e) {
     BracketLeft: () => { octave = Math.max(24, octave - 12); showHelp(); },
     BracketRight: () => { octave = Math.min(84, octave + 12); showHelp(); },
   };
+  if (!virtual() && (row >= 0 || e.code.startsWith("Bracket"))) return;
   if (row < 0 && !actions[e.code]) return;
   e.preventDefault();
   if (e.repeat) return;
@@ -901,7 +951,7 @@ $("desk").onclick = async () => {
   document.body.style.overflow = "hidden";
   document.body.append(canvas, help); showHelp();
   camera.near = .01; lineUp(); askInstrument(); dot.visible = false;
-  chooser.mesh.position.set(0, 1.32, -.3); chooser.mesh.rotation.set(0, 0, 0); chooser.mesh.visible = placed = true;
+  chooser.mesh.position.set(0, 1.32, -.3); chooser.mesh.rotation.set(0, 0, 0); chooser.mesh.scale.setScalar(1.7); chooser.mesh.visible = placed = true;
   resize(); addEventListener("resize", resize);
   addEventListener("keydown", keyDown);
   addEventListener("keyup", e => release(e.code));
