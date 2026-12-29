@@ -808,7 +808,7 @@ function frame(ms) {
   if (desktop) { typed = new Set(typedQueue); typedQueue = []; } else controls(dt);
   if (piano) {
     touch(ms / 1000); lightKeys();
-    if (desktop) { board.visible = true; padGroup.visible = screen === "game"; }
+    if (desktop) { padGroup.visible = screen === "game"; }
   }
   drawHands();
   if (piano && screen === "game") game(dt, ms / 1000);
@@ -843,7 +843,7 @@ function autoLineUp() {
   build(new THREE.Vector3(-half, .75, -.5), new THREE.Vector3(half, .75, -.5));
 }
 function showHelp() {
-  help.textContent = `Play: Z row and Q row (from C${octave / 12 - 1}), or click keys. [ ] octave. Space pause, Backspace restart, Tab hands, Esc menu, ←→ speed, ↑↓ skip and L loop (Wait mode). Right-drag to look around, scroll to zoom, V close-up.`;
+  help.textContent = `Play: Z row and Q row (from C${octave / 12 - 1}), or click the virtual keys. [ ] octave. Space pause, Backspace restart, Tab hands, Esc menu, ←→ speed, ↑↓ skip and L loop (Wait mode). Right-drag to look around, scroll to zoom, V close-up.`;
   const exit = document.createElement("button"); exit.textContent = "Exit"; exit.onclick = () => location.reload();
   help.append(exit);
 }
@@ -886,7 +886,7 @@ function mouseAt(e, click) {
       const i = ray.intersectObjects(padGroup.children, false)[0];
       if (i) return tapPads[padGroup.children.indexOf(i.object)].run();
     } else if (ray.intersectObject(menu.mesh)[0]) return;
-    const hit = ray.intersectObjects(Object.values(keyMesh), false)[0];
+    const hit = board.visible && ray.intersectObjects(Object.values(keyMesh), false)[0];
     if (hit) press("mouse", +Object.keys(keyMesh).find(n => keyMesh[n] === hit.object));
   }
 }
