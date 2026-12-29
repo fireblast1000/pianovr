@@ -19,7 +19,7 @@ canvas.desk{position:fixed;inset:0;touch-action:none}
 <ul>
 <li>Line up: touch a controller to the back-left corner of your piano keys and pull the trigger, then the back-right corner. Stick up/down pushes the green dot out or in.</li>
 <li>Menus: point and pull the trigger, or with bare hands point and pinch.</li>
-<li>Virtual keys (turn on in Settings): line up on a table, put the controllers down and tap the keys. The pads left of the keyboard pause, restart and change speed. First use Set table height in Settings. Tap quickly by flicking or poking with a finger; resting your hand does nothing.</li>
+<li>Virtual keys (turn on in Settings): line up on a table, put the controllers down and tap the keys. The pads left of the keyboard pause, restart and change speed. First use Set table height in Settings. Touch a key to play it and lift to let go.</li>
 <li>In a song: <b>X/A</b> pause, <b>Y/B</b> restart, <b>trigger</b> change hands, stick left/right speed, <b>stick click</b> menu.</li>
 <li>Wait mode only: <b>grip</b> loop start/end/off, stick up/down skip.</li>
 </ul>
@@ -334,20 +334,16 @@ function choose(from, forward, click) {
 
 // ---------- virtual keyboard: tap a table, tracked by your fingertips ----------
 const TIPS = ["thumb-tip", "index-finger-tip", "middle-finger-tip", "ring-finger-tip", "pinky-finger-tip"];
-const KNUCKLES = ["thumb-metacarpal", "index-finger-phalanx-proximal", "middle-finger-phalanx-proximal",
-  "ring-finger-phalanx-proximal", "pinky-finger-phalanx-proximal"];
-// how far (m) a finger must tap, and how fast (m/s). Resting your hand is slower than this
-const TOUCH = {Low: {far: .009, fast: .2, reach: .01}, Normal: {far: .006, fast: .12, reach: .014},
-  High: {far: .004, fast: .07, reach: .022}};
+// how close (m) a fingertip must get to the table to press. Speed doesn't matter
+const TOUCH = {Low: .005, Normal: .007, High: .011};
 let measureAt = null;   // when to read the table height
 const handModels = [0, 1].map(i => { const h = renderer.xr.getHand(i); scene.add(h); return h; });
-const lastTap = [{at: -9, strength: 0}, {at: -9, strength: 0}];
 const fingers = Array.from({length: 10}, () => {
   const marker = new THREE.Mesh(new THREE.SphereGeometry(.005), solid(0xffffff));
   marker.visible = false; scene.add(marker);
   const shadow = new THREE.Mesh(new THREE.CircleGeometry(1, 20), solid(0x00ccff));
   shadow.visible = false; shadow.renderOrder = 2; shadow.material.depthTest = false; scene.add(shadow);
-  return {marker, shadow, past: [], armed: false, down: false, poke: false, low: 0, key: null, stop: null};
+  return {marker, shadow, armed: false, down: false, key: null, stop: null};
 });
 let backdrop = null, beats = [], board = null, tapPads = [], padGroup = null, keyMesh = {}, keyLength = .15, synth = null;
 let presses = new Set();   // keys tapped during this frame
@@ -420,11 +416,10 @@ function sound(n) {
 }
 function lift(f) {
   if (f.stop) f.stop();
-  f.down = false; f.poke = false; f.pending = null; f.key = null; f.stop = null; f.past = [];
+  f.down = false; f.key = null; f.stop = null;
 }
 const spot = new THREE.Vector3();
-// A press is a finger moving on its own: flicking down from its knuckle, or poking
-// out below the other fingers. A whole flat hand moving down plays nothing.
+// A fingertip presses when it reaches the table and lets go when it lifts
 function touch(t) {
   presses = new Set(midiQueue); midiQueue = [];
   const surface = settings.height / 100;
@@ -433,78 +428,33 @@ function touch(t) {
   padGroup.visible = screen === "game" && tracked; padGroup.position.y = surface;
   piano.updateMatrixWorld(true);
   if (measureAt !== null) return measure(t);
-  handModels.forEach((hand, h) => {
-    const read = TIPS.map((name, i) => {
-      const f = fingers[h * 5 + i];
-      const tip = hand.joints && hand.joints[name], base = hand.joints && hand.joints[KNUCKLES[i]];
-      if (!hand.visible || !tip || !tip.visible || !base || !base.visible || !(virtual() || padGroup.visible)) {
-        lift(f); f.armed = false; f.marker.visible = f.shadow.visible = false; return null;
-      }
-      tip.getWorldPosition(f.marker.position); f.marker.visible = true;
-      const p = piano.worldToLocal(f.marker.position.clone());
-      const y = p.y - (tip.jointRadius || .008) - surface;      // bottom of the fingertip
-      const bend = p.y - piano.worldToLocal(base.getWorldPosition(spot)).y;   // tip against knuckle
-      f.past = f.past.filter(q => t - q.t < .16); f.past.push({t, bend, y});
-      // downward speed, read over at least 25 ms so that tracking shake doesn't count
-      const recent = f.past.filter(q => t - q.t > .025 && t - q.t < .09);
-      const speed = key => Math.max(0, ...recent.map(q => (q[key] - (key === "y" ? y : bend)) / (t - q.t)));
-      return {f, i, p, y, bend, drop: Math.max(...f.past.map(q => q.bend)) - bend,
-        flickSpeed: speed("bend"), fallSpeed: speed("y")};
-    });
-    // movement shared by all four fingers is the hand tilting, not a key press
-    const four = read.slice(1).filter(Boolean);
-    const shared = four.length === 4 ? Math.max(0, Math.min(...four.map(r => r.drop))) : 0;
-    for (const r of read) {
-      if (!r) continue;
-      const {f, i, p, y} = r;
-      f.marker.material.color.setHex(f.down ? 0x00ff88 : 0xffffff);
-      // the spot under each finger shrinks as the finger gets closer
-      f.shadow.visible = y < .12;
-      f.shadow.position.copy(piano.localToWorld(spot.set(p.x, surface + .002, p.z)));
-      f.shadow.quaternion.copy(piano.quaternion); f.shadow.rotateX(-Math.PI / 2);
-      f.shadow.scale.setScalar(.003 + Math.max(0, y) * .12);
-      f.shadow.material.opacity = .7;
-      if (f.down) {
-        f.low = Math.min(f.low, r.bend);
-        if (r.bend > f.low + .005 || y > (f.poke ? .016 : .045)) lift(f);
-        continue;
-      }
-      if (y > .012) f.armed = true;
-      const others = four.filter(o => o !== r).map(o => o.y).sort((a, b) => a - b);
-      const need = TOUCH[settings.touch];
-      const flick = r.drop - shared > need.far && r.flickSpeed > need.fast && y < need.reach;
-      const poke = i > 0 && f.armed && y < .008 && r.fallSpeed > need.fast &&
-        others.length === 3 && others[1] - y > .015;
-      if ((flick || poke) && y > -.06) {
-        const strength = Math.max(r.drop - shared, poke ? need.far : 0);
-        // a finger dragged along by a stronger one that just tapped is ignored
-        if (!f.pending && t - lastTap[h].at < .14 && strength < lastTap[h].strength * .65) { f.armed = false; continue; }
-        f.pending = f.pending || {at: t, strength: 0, y: 9};
-        f.pending.strength = Math.max(f.pending.strength, strength);
-        f.pending.poke = !flick;
-      }
-      if (f.pending && y < f.pending.y) Object.assign(f.pending, {y, x: p.x, z: p.z});
+  const press = TOUCH[settings.touch], clear = press + .008;   // the gap stops shaky tracking re-pressing
+  handModels.forEach((hand, h) => TIPS.forEach((name, i) => {
+    const f = fingers[h * 5 + i], tip = hand.joints && hand.joints[name];
+    if (!hand.visible || !tip || !tip.visible || !(virtual() || padGroup.visible)) {
+      lift(f); f.armed = false; f.marker.visible = f.shadow.visible = false; return;
     }
-    decide(h, t);
-  });
-}
-// wait a moment, then let only the finger(s) that moved most and went lowest play
-function decide(h, t) {
-  const waiting = fingers.slice(h * 5, h * 5 + 5).filter(f => f.pending);
-  if (!waiting.length || t - Math.min(...waiting.map(f => f.pending.at)) < .045) return;
-  const strongest = Math.max(...waiting.map(f => f.pending.strength));
-  const lowest = Math.min(...waiting.map(f => f.pending.y));
-  lastTap[h] = {at: t, strength: strongest};
-  for (const f of waiting) {
-    const tap = f.pending; f.pending = null; f.armed = false;
-    if (tap.strength < strongest * .65 || tap.y > lowest + .008) { f.past = []; continue; }
-    const pad = padGroup.visible && tapPads.find(b => Math.abs(tap.x - b.x) < .035 && Math.abs(tap.z - b.z) < .021);
-    const n = pad || !virtual() ? null : keyAt(tap.x, tap.z);
-    if (!pad && n === null) continue;
-    f.down = true; f.poke = tap.poke; f.past = [];
-    if (pad) { pad.run(); continue; }
+    tip.getWorldPosition(f.marker.position); f.marker.visible = true;
+    const p = piano.worldToLocal(f.marker.position.clone());
+    const y = p.y - (tip.jointRadius || .008) - surface;      // bottom of the fingertip
+    f.marker.material.color.setHex(f.down ? 0x00ff88 : 0xffffff);
+    // the spot under each finger shrinks as the finger gets closer
+    f.shadow.visible = y < .12;
+    f.shadow.position.copy(piano.localToWorld(spot.set(p.x, surface + .002, p.z)));
+    f.shadow.quaternion.copy(piano.quaternion); f.shadow.rotateX(-Math.PI / 2);
+    f.shadow.scale.setScalar(.003 + Math.max(0, y) * .12);
+    f.shadow.material.opacity = .7;
+    if (f.down) { if (y > clear) lift(f); return; }
+    if (y > clear) f.armed = true;
+    if (!f.armed || y > press || y < -.06) return;
+    f.armed = false;
+    const pad = padGroup.visible && tapPads.find(b => Math.abs(p.x - b.x) < .035 && Math.abs(p.z - b.z) < .021);
+    const n = pad || !virtual() ? null : keyAt(p.x, p.z);
+    if (!pad && n === null) return;
+    f.down = true;
+    if (pad) return pad.run();
     f.key = n; presses.add(n); f.stop = sound(n);
-  }
+  }));
 }
 function lightKeys() {
   const wanted = {};
